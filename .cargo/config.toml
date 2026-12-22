@@ -1,0 +1,3 @@
+[env]
+# 本机 Homebrew FFmpeg 9.1 的头文件与动态库位置（跨平台构建时用环境变量覆盖即可）。
+FFMPEG_DIR = "/opt/homebrew"
