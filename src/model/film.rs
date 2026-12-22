@@ -408,6 +408,17 @@ pub fn format_duration(secs: u32) -> String {
 static RUNTIME_LIBRARY: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 /// Jellyfin 真实片库（P3）：与本地片库分开保存，切换来源时互不覆盖。
 static JELLYFIN_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
+/// Emby 真实片库（P4）：与 Jellyfin 分开保存，切换来源时互不覆盖。
+static EMBY_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
+
+/// 在线媒体服务器来源对应的真实片库槽位（非服务器来源返回 None）。
+fn server_runtime(source: SourceId) -> Option<&'static RwLock<Option<&'static [Film]>>> {
+    match source {
+        SourceId::Jellyfin => Some(&JELLYFIN_RUNTIME),
+        SourceId::Emby => Some(&EMBY_RUNTIME),
+        _ => None,
+    }
+}
 /// 当前运行期片库是否来自网络串流（区分本地文件夹扫描与远程流）。
 static REMOTE_RUNTIME: AtomicBool = AtomicBool::new(false);
 
@@ -419,13 +430,13 @@ pub fn active_source() -> SourceId {
     plugin::active()
 }
 
-/// 当前生效的片库：本地来源返回演示或真实扫描片库；Jellyfin 已同步时返回真实片库，
+/// 当前生效的片库：本地来源返回演示或真实扫描片库；Jellyfin / Emby 已同步时返回真实片库，
 /// 否则返回对应插件的演示条目。
 pub fn library() -> &'static [Film] {
     let source = active_source();
     if !source.is_local() {
-        if source == SourceId::Jellyfin {
-            if let Ok(guard) = JELLYFIN_RUNTIME.read() {
+        if let Some(slot) = server_runtime(source) {
+            if let Ok(guard) = slot.read() {
                 if let Some(films) = *guard {
                     return films;
                 }
@@ -443,15 +454,12 @@ pub fn library() -> &'static [Film] {
     &FILMS
 }
 
-/// 当前是否使用真实片库（本地文件夹扫描 / 网络串流，或已同步的 Jellyfin 片库；
+/// 当前是否使用真实片库（本地文件夹扫描 / 网络串流，或已同步的 Jellyfin / Emby 片库；
 /// 在线插件的演示条目不算真实片库）。
 pub fn using_real_library() -> bool {
     let source = active_source();
-    if source == SourceId::Jellyfin {
-        return JELLYFIN_RUNTIME
-            .read()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false);
+    if let Some(slot) = server_runtime(source) {
+        return slot.read().map(|guard| guard.is_some()).unwrap_or(false);
     }
     source.is_local()
         && RUNTIME_LIBRARY
@@ -489,18 +497,18 @@ pub fn install_remote_library(films: Vec<Film>) -> usize {
     count
 }
 
-/// 为指定在线来源安装真实片库（目前 P3 仅 Jellyfin），不改变当前来源。
+/// 为指定在线来源安装真实片库（Jellyfin / Emby），不改变当前来源。
 pub fn install_source_library(source: SourceId, films: Vec<Film>) -> usize {
     if source.is_local() {
         return install_library(films);
     }
-    if source != SourceId::Jellyfin {
+    let Some(slot) = server_runtime(source) else {
         return 0;
-    }
-    // Jellyfin 按需加载：连接时可能尚无影片，但仍需标记为真实片库，避免回退演示条目。
+    };
+    // 按需加载：连接时可能尚无影片，但仍需标记为真实片库，避免回退演示条目。
     let leaked: &'static [Film] = Box::leak(films.into_boxed_slice());
     let count = leaked.len();
-    if let Ok(mut guard) = JELLYFIN_RUNTIME.write() {
+    if let Ok(mut guard) = slot.write() {
         *guard = Some(leaked);
     }
     count
@@ -508,8 +516,8 @@ pub fn install_source_library(source: SourceId, films: Vec<Film>) -> usize {
 
 /// 卸载指定在线来源的真实片库（清除连接或测试清理时使用）。
 pub fn uninstall_source_library(source: SourceId) {
-    if source == SourceId::Jellyfin {
-        if let Ok(mut guard) = JELLYFIN_RUNTIME.write() {
+    if let Some(slot) = server_runtime(source) {
+        if let Ok(mut guard) = slot.write() {
             *guard = None;
         }
     }
@@ -521,6 +529,9 @@ pub fn restore_demo_library() {
         *guard = None;
     }
     if let Ok(mut guard) = JELLYFIN_RUNTIME.write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = EMBY_RUNTIME.write() {
         *guard = None;
     }
     REMOTE_RUNTIME.store(false, Ordering::Relaxed);

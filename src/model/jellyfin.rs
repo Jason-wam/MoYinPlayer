@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::media::jellyfin::{
     self as proto, DownloadedPoster, FetchOutcome, FetchedChildren, JellyfinAuthMode,
-    LazyConnectOutcome, RemoteFilm, RemoteNode, RemoteNodeKind, RemoteView,
+    LazyConnectOutcome, RemoteFilm, RemoteNode, RemoteNodeKind, RemoteView, ServerKind,
 };
 use crate::media::MediaSource;
 
@@ -25,11 +25,11 @@ pub use crate::media::jellyfin::JellyfinAuthMode as AuthMode;
 
 pub const CREDENTIAL_SLOT_KEY: &str = "jellyfin";
 pub const CREDENTIAL_REF: &str = "jellyfin:default";
+/// Emby 在 `state.json` 中的凭据槽位键（与 Jellyfin 相互独立）。
+pub const EMBY_CREDENTIAL_SLOT_KEY: &str = "emby";
 const CREDENTIALS_FILE: &str = "credentials.json";
 const CREDENTIALS_VERSION: u32 = 1;
-const CACHE_FILE: &str = "jellyfin_library.json";
 const CACHE_VERSION: u32 = 2;
-const POSTER_DIR: &str = "jellyfin-posters";
 
 const PLACEHOLDER_IMAGE: &str = "placeholder.jpg";
 
@@ -93,41 +93,78 @@ struct Runtime {
     tree: Option<Arc<LibraryTree>>,
 }
 
-static RUNTIME: RwLock<Runtime> = RwLock::new(Runtime {
-    prefs: JellyfinPrefs {
-        server_url: String::new(),
-        username: String::new(),
-        user_id: String::new(),
-        auth_mode: JellyfinAuthMode::Password,
-    },
-    token: None,
-    status: JellyfinStatus::Unconfigured,
-    tree: None,
-});
-
-fn lock_read() -> std::sync::RwLockReadGuard<'static, Runtime> {
-    RUNTIME.read().unwrap_or_else(|e| e.into_inner())
+const fn new_runtime() -> Runtime {
+    Runtime {
+        prefs: JellyfinPrefs {
+            server_url: String::new(),
+            username: String::new(),
+            user_id: String::new(),
+            auth_mode: JellyfinAuthMode::Password,
+        },
+        token: None,
+        status: JellyfinStatus::Unconfigured,
+        tree: None,
+    }
 }
 
-fn lock_write() -> std::sync::RwLockWriteGuard<'static, Runtime> {
-    RUNTIME.write().unwrap_or_else(|e| e.into_inner())
+/// Jellyfin 运行期（保持 P3 以来的单例行为）。
+static RUNTIME: RwLock<Runtime> = RwLock::new(new_runtime());
+/// Emby 运行期（P4）：与 Jellyfin 完全隔离，切换来源互不覆盖。
+static EMBY_RUNTIME: RwLock<Runtime> = RwLock::new(new_runtime());
+
+fn runtime_lock(kind: ServerKind) -> &'static RwLock<Runtime> {
+    match kind {
+        ServerKind::Jellyfin => &RUNTIME,
+        ServerKind::Emby => &EMBY_RUNTIME,
+    }
+}
+
+fn lock_read(kind: ServerKind) -> std::sync::RwLockReadGuard<'static, Runtime> {
+    runtime_lock(kind).read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_write(kind: ServerKind) -> std::sync::RwLockWriteGuard<'static, Runtime> {
+    runtime_lock(kind)
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn prefs() -> JellyfinPrefs {
-    lock_read().prefs.clone()
+    prefs_for(ServerKind::Jellyfin)
+}
+
+/// 指定服务器类型的连接偏好（Emby 使用 `prefs_for(ServerKind::Emby)`）。
+pub fn prefs_for(kind: ServerKind) -> JellyfinPrefs {
+    lock_read(kind).prefs.clone()
 }
 
 pub fn status() -> JellyfinStatus {
-    lock_read().status.clone()
+    status_for(ServerKind::Jellyfin)
+}
+
+/// 指定服务器类型的连接状态。
+pub fn status_for(kind: ServerKind) -> JellyfinStatus {
+    lock_read(kind).status.clone()
 }
 
 pub fn token() -> Option<String> {
-    lock_read().token.clone()
+    token_for(ServerKind::Jellyfin)
 }
 
-/// 测试 / 恢复演示片库时清空运行时（不触碰磁盘）。
+/// 指定服务器类型的当前内存令牌。
+pub fn token_for(kind: ServerKind) -> Option<String> {
+    lock_read(kind).token.clone()
+}
+
+/// 测试 / 恢复演示片库时清空运行时（不触碰磁盘；Jellyfin 与 Emby 一并清空）。
 pub fn reset_runtime() {
-    let mut guard = lock_write();
+    reset_runtime_for(ServerKind::Jellyfin);
+    reset_runtime_for(ServerKind::Emby);
+}
+
+/// 只清空指定服务器类型的运行时。
+pub fn reset_runtime_for(kind: ServerKind) {
+    let mut guard = lock_write(kind);
     guard.prefs = JellyfinPrefs::default();
     guard.token = None;
     guard.status = JellyfinStatus::Unconfigured;
@@ -137,7 +174,12 @@ pub fn reset_runtime() {
 /// 当前 Jellyfin 片库的媒体库分类与文件夹树；旧缓存或未同步时为空。
 /// 查找某部影片在 Jellyfin 媒体树中的层级路径（媒体库 → 剧集 → 季 → 影片）。
 pub fn film_path_names(film_id: &str) -> Option<Vec<String>> {
-    let tree = library_tree()?;
+    film_path_names_for(ServerKind::from_film_id(film_id), film_id)
+}
+
+/// 在指定服务器类型的媒体树中查找影片层级路径。
+pub fn film_path_names_for(kind: ServerKind, film_id: &str) -> Option<Vec<String>> {
+    let tree = library_tree_for(kind)?;
     fn collect(node: &LibraryNode, film_id: &str, trail: &mut Vec<String>) -> Option<Vec<String>> {
         if node.film_id.as_deref() == Some(film_id) {
             let mut out = trail.clone();
@@ -163,18 +205,28 @@ pub fn film_path_names(film_id: &str) -> Option<Vec<String>> {
 }
 
 pub fn library_tree() -> Option<Arc<LibraryTree>> {
-    lock_read().tree.clone()
+    library_tree_for(ServerKind::Jellyfin)
 }
 
-fn set_runtime_tree(tree: LibraryTree) {
-    lock_write().tree = Some(Arc::new(tree));
+/// 指定服务器类型的媒体库 / 文件夹树。
+pub fn library_tree_for(kind: ServerKind) -> Option<Arc<LibraryTree>> {
+    lock_read(kind).tree.clone()
+}
+
+fn set_runtime_tree(kind: ServerKind, tree: LibraryTree) {
+    lock_write(kind).tree = Some(Arc::new(tree));
 }
 
 /// 运行期设置为已连接（片库安装后调用，记录影片数量）。
 pub fn mark_connected(prefs: JellyfinPrefs, token: String, count: usize) {
+    mark_connected_for(ServerKind::Jellyfin, prefs, token, count);
+}
+
+/// 按服务器类型标记已连接。
+pub fn mark_connected_for(kind: ServerKind, prefs: JellyfinPrefs, token: String, count: usize) {
     let prefs = prefs.normalized();
     let server = host_display(&prefs.server_url);
-    let mut guard = lock_write();
+    let mut guard = lock_write(kind);
     guard.status = JellyfinStatus::Connected {
         server,
         username: prefs.username.clone(),
@@ -186,7 +238,12 @@ pub fn mark_connected(prefs: JellyfinPrefs, token: String, count: usize) {
 
 /// 令牌失效：清空内存令牌并回到「需要重新登录」。
 pub fn mark_needs_auth() {
-    let mut guard = lock_write();
+    mark_needs_auth_for(ServerKind::Jellyfin);
+}
+
+/// 指定服务器类型的令牌失效处理。
+pub fn mark_needs_auth_for(kind: ServerKind) {
+    let mut guard = lock_write(kind);
     guard.token = None;
     if guard.prefs.is_configured() {
         guard.status = JellyfinStatus::NeedsAuth {
@@ -200,7 +257,12 @@ pub fn mark_needs_auth() {
 /// 记录一次连接失败的偏好（例如首次填写了服务器但鉴权失败）：保留草稿地址，状态仍未配置。
 #[allow(dead_code)]
 pub fn mark_connect_failed() {
-    let mut guard = lock_write();
+    mark_connect_failed_for(ServerKind::Jellyfin);
+}
+
+#[allow(dead_code)]
+pub fn mark_connect_failed_for(kind: ServerKind) {
+    let mut guard = lock_write(kind);
     if guard.token.is_none() {
         guard.status = if guard.prefs.is_configured() {
             JellyfinStatus::NeedsAuth {
@@ -214,7 +276,12 @@ pub fn mark_connect_failed() {
 
 /// 在「保留当前登录态」的情况下更新已连接片数（同步后刷新文案）。
 pub fn update_connected_count(count: usize) {
-    let mut guard = lock_write();
+    update_connected_count_for(ServerKind::Jellyfin, count);
+}
+
+/// 按服务器类型更新已连接片数。
+pub fn update_connected_count_for(kind: ServerKind, count: usize) {
+    let mut guard = lock_write(kind);
     if let JellyfinStatus::Connected {
         server, username, ..
     } = guard.status.clone()
@@ -233,8 +300,18 @@ pub fn reusable_session(
     username: &str,
     auth_mode: JellyfinAuthMode,
 ) -> Option<(String, String)> {
+    reusable_session_for(ServerKind::Jellyfin, server_url, username, auth_mode)
+}
+
+/// 按服务器类型判断已保存会话是否可复用。
+pub fn reusable_session_for(
+    kind: ServerKind,
+    server_url: &str,
+    username: &str,
+    auth_mode: JellyfinAuthMode,
+) -> Option<(String, String)> {
     let normalized = proto::normalize_server_url(server_url).ok()?;
-    let runtime = lock_read();
+    let runtime = lock_read(kind);
     let token = runtime.token.clone()?;
     if !runtime.prefs.is_configured() || runtime.prefs.auth_mode != auth_mode {
         return None;
@@ -277,11 +354,21 @@ pub fn credentials_path_in(config_dir: &Path) -> PathBuf {
 }
 
 pub fn cache_path_in(config_dir: &Path) -> PathBuf {
-    config_dir.join(CACHE_FILE)
+    cache_path_in_for(ServerKind::Jellyfin, config_dir)
+}
+
+/// 指定服务器类型的片库缓存文件路径。
+pub fn cache_path_in_for(kind: ServerKind, config_dir: &Path) -> PathBuf {
+    config_dir.join(kind.cache_file())
 }
 
 pub fn poster_dir_in(config_dir: &Path) -> PathBuf {
-    config_dir.join(POSTER_DIR)
+    poster_dir_in_for(ServerKind::Jellyfin, config_dir)
+}
+
+/// 指定服务器类型的海报缓存目录。
+pub fn poster_dir_in_for(kind: ServerKind, config_dir: &Path) -> PathBuf {
+    config_dir.join(kind.poster_dir())
 }
 
 fn read_credential_file(path: &Path) -> CredentialFile {
@@ -343,11 +430,16 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn save_token_to(config_dir: &Path, token: &str) -> Result<(), String> {
+    save_token_to_for(ServerKind::Jellyfin, config_dir, token)
+}
+
+/// 按服务器类型把令牌 / API Key 写入独立凭据文件的对应槽位。
+pub fn save_token_to_for(kind: ServerKind, config_dir: &Path, token: &str) -> Result<(), String> {
     let path = credentials_path_in(config_dir);
     let mut file = read_credential_file(&path);
     file.version = CREDENTIALS_VERSION;
     file.tokens
-        .insert(CREDENTIAL_REF.to_owned(), token.to_owned());
+        .insert(kind.credential_ref().to_owned(), token.to_owned());
     let mut text =
         serde_json::to_string_pretty(&file).map_err(|err| format!("保存凭据失败：{err}"))?;
     text.push('\n');
@@ -355,20 +447,30 @@ pub fn save_token_to(config_dir: &Path, token: &str) -> Result<(), String> {
 }
 
 pub fn load_token_from(config_dir: &Path) -> Option<String> {
+    load_token_from_for(ServerKind::Jellyfin, config_dir)
+}
+
+/// 按服务器类型读取已保存的令牌 / API Key。
+pub fn load_token_from_for(kind: ServerKind, config_dir: &Path) -> Option<String> {
     let path = credentials_path_in(config_dir);
     read_credential_file(&path)
         .tokens
-        .remove(CREDENTIAL_REF)
+        .remove(kind.credential_ref())
         .filter(|t| !t.trim().is_empty())
 }
 
 pub fn remove_token_from(config_dir: &Path) -> Result<(), String> {
+    remove_token_from_for(ServerKind::Jellyfin, config_dir)
+}
+
+/// 按服务器类型移除凭据文件中的对应槽位。
+pub fn remove_token_from_for(kind: ServerKind, config_dir: &Path) -> Result<(), String> {
     let path = credentials_path_in(config_dir);
     if !path.exists() {
         return Ok(());
     }
     let mut file = read_credential_file(&path);
-    file.tokens.remove(CREDENTIAL_REF);
+    file.tokens.remove(kind.credential_ref());
     if file.tokens.is_empty() {
         return match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -526,7 +628,12 @@ pub fn merge_children(tree: &mut LibraryTree, parent_id: &str, children: Vec<Lib
 
 /// 查找与给定影片同一父文件夹（同一目录 / 同季 / 同分类）的所有影片 id，按树中顺序返回。
 pub fn sibling_film_ids(film_id: &str) -> Option<Vec<String>> {
-    let tree = library_tree()?;
+    sibling_film_ids_for(ServerKind::from_film_id(film_id), film_id)
+}
+
+/// 在指定服务器类型的媒体树中查找兄弟影片。
+pub fn sibling_film_ids_for(kind: ServerKind, film_id: &str) -> Option<Vec<String>> {
+    let tree = library_tree_for(kind)?;
     fn search(nodes: &[LibraryNode], film_id: &str) -> Option<Vec<String>> {
         if let Some(node) = nodes
             .iter()
@@ -659,7 +766,12 @@ pub fn decode_poster_rgba(bytes: &[u8]) -> Option<PosterRgba> {
     })
 }
 
-fn remote_to_cached(remote: &RemoteFilm, _index: usize, poster_file: Option<String>) -> CachedFilm {
+fn remote_to_cached(
+    kind: ServerKind,
+    remote: &RemoteFilm,
+    _index: usize,
+    poster_file: Option<String>,
+) -> CachedFilm {
     let genre = if remote.genres.is_empty() {
         "电影".to_owned()
     } else {
@@ -673,10 +785,10 @@ fn remote_to_cached(remote: &RemoteFilm, _index: usize, poster_file: Option<Stri
         .map(proto::format_size)
         .unwrap_or_else(|| "—".to_owned());
     CachedFilm {
-        id: format!("jellyfin-{}", remote.id),
+        id: kind.film_id(&remote.id),
         cn: remote.name.clone(),
         en: remote.original_title.clone(),
-        alt: format!("《{}》Jellyfin 电影封面", remote.name),
+        alt: format!("《{}》{} 电影封面", remote.name, kind.display_name()),
         img: PLACEHOLDER_IMAGE.to_owned(),
         year: remote.year,
         director: remote.director.clone(),
@@ -689,7 +801,7 @@ fn remote_to_cached(remote: &RemoteFilm, _index: usize, poster_file: Option<Stri
         rating,
         file: remote.file_name.clone(),
         path: remote.stream_url.clone(),
-        sub: "Jellyfin 直连 · 由内嵌 FFmpeg 解码".to_owned(),
+        sub: format!("{} 直连 · 由内嵌 FFmpeg 解码", kind.display_name()),
         poster_file,
     }
 }
@@ -883,6 +995,7 @@ pub fn build_library_tree(views: &[RemoteView], nodes: &[RemoteNode]) -> Library
 
 /// 把后台拉取结果落盘（凭据 / 海报 / 片库缓存）并更新运行时；运行期失败则回退演示片库。
 pub fn commit_outcome(config_dir: &Path, outcome: &FetchOutcome) -> InstalledLibrary {
+    let kind = outcome.kind;
     let prefs = JellyfinPrefs {
         server_url: outcome.server_url.clone(),
         username: outcome.username.clone(),
@@ -906,7 +1019,7 @@ pub fn commit_outcome(config_dir: &Path, outcome: &FetchOutcome) -> InstalledLib
             .and_then(|poster| decode_poster_rgba(&poster.bytes).map(|rgba| (poster, rgba)));
         let (poster_file, rgba) = match decoded {
             Some((poster, rgba)) => {
-                let film_id = format!("jellyfin-{}", remote.id);
+                let film_id = kind.film_id(&remote.id);
                 let file_name = poster_file_name(&film_id);
                 poster_writes.push((file_name.clone(), poster.bytes.clone()));
                 (Some(file_name), Some(rgba))
@@ -918,7 +1031,7 @@ pub fn commit_outcome(config_dir: &Path, outcome: &FetchOutcome) -> InstalledLib
                 (None, None)
             }
         };
-        let cached = remote_to_cached(remote, index, poster_file);
+        let cached = remote_to_cached(kind, remote, index, poster_file);
         if let Some(rgba) = rgba {
             posters_rgba.push((cached.id.clone(), rgba));
         }
@@ -940,7 +1053,7 @@ pub fn commit_outcome(config_dir: &Path, outcome: &FetchOutcome) -> InstalledLib
             warning = Some(message);
         }
     };
-    let poster_dir = poster_dir_in(config_dir);
+    let poster_dir = poster_dir_in_for(kind, config_dir);
     if let Err(err) = fs::create_dir_all(&poster_dir) {
         record_warning(format!("保存海报缓存失败：{err}"));
     } else {
@@ -959,17 +1072,17 @@ pub fn commit_outcome(config_dir: &Path, outcome: &FetchOutcome) -> InstalledLib
             }
         }
     }
-    let cache_path = cache_path_in(config_dir);
+    let cache_path = cache_path_in_for(kind, config_dir);
     if let Err(err) = write_json_atomic(&cache_path, &cache) {
         record_warning(format!("保存片库缓存失败：{err}"));
     }
-    if let Err(err) = save_token_to(config_dir, &outcome.token) {
+    if let Err(err) = save_token_to_for(kind, config_dir, &outcome.token) {
         record_warning(format!("保存登录凭据失败：{err}"));
     }
 
     let count = films.len();
-    set_runtime_tree(tree);
-    mark_connected(prefs.clone(), outcome.token.clone(), count);
+    set_runtime_tree(kind, tree);
+    mark_connected_for(kind, prefs.clone(), outcome.token.clone(), count);
     InstalledLibrary {
         films,
         posters: posters_rgba,
@@ -1000,6 +1113,7 @@ pub struct ChildrenInstalled {
 
 /// 快速连接：只落盘 `/Views` 媒体库分类与少量示例影片，保留旧缓存中已下载影片与海报引用。
 pub fn commit_lazy_views(config_dir: &Path, outcome: &LazyConnectOutcome) -> LazyInstalled {
+    let kind = outcome.kind;
     let prefs = JellyfinPrefs {
         server_url: outcome.server_url.clone(),
         username: outcome.username.clone(),
@@ -1008,18 +1122,18 @@ pub fn commit_lazy_views(config_dir: &Path, outcome: &LazyConnectOutcome) -> Laz
     }
     .normalized();
     let mut cache_films: Vec<CachedFilm> = Vec::new();
-    if let Ok(Some(cache)) = read_cache(&cache_path_in(config_dir)) {
+    if let Ok(Some(cache)) = read_cache(&cache_path_in_for(kind, config_dir)) {
         if cache.prefs.server_url.trim() == prefs.server_url.trim() {
             cache_films = cache.films;
         }
     }
     for remote in &outcome.sample_films {
-        let id = format!("jellyfin-{}", remote.id);
+        let id = kind.film_id(&remote.id);
         if cache_films.iter().any(|film| film.id == id) {
             continue;
         }
         let index = cache_films.len();
-        cache_films.push(remote_to_cached(remote, index, None));
+        cache_films.push(remote_to_cached(kind, remote, index, None));
     }
     let films: Vec<Film> = cache_films.iter().map(cached_to_film).collect();
     let tree = build_lazy_views_tree(&outcome.views);
@@ -1030,17 +1144,17 @@ pub fn commit_lazy_views(config_dir: &Path, outcome: &LazyConnectOutcome) -> Laz
         tree: tree.clone(),
     };
     let mut warning: Option<String> = None;
-    if let Err(err) = write_json_atomic(&cache_path_in(config_dir), &cache) {
+    if let Err(err) = write_json_atomic(&cache_path_in_for(kind, config_dir), &cache) {
         warning = Some(format!("保存片库缓存失败：{err}"));
     }
-    if let Err(err) = save_token_to(config_dir, &outcome.token) {
+    if let Err(err) = save_token_to_for(kind, config_dir, &outcome.token) {
         if warning.is_none() {
             warning = Some(format!("保存登录凭据失败：{err}"));
         }
     }
     let count = films.len();
-    set_runtime_tree(tree);
-    mark_connected(prefs.clone(), outcome.token.clone(), count);
+    set_runtime_tree(kind, tree);
+    mark_connected_for(kind, prefs.clone(), outcome.token.clone(), count);
     LazyInstalled {
         films,
         prefs,
@@ -1054,23 +1168,24 @@ pub fn commit_children(
     parent_id: &str,
     fetched: &FetchedChildren,
 ) -> Result<ChildrenInstalled, String> {
-    let mut tree = lock_read()
+    let kind = fetched.kind;
+    let mut tree = lock_read(kind)
         .tree
         .clone()
         .map(|tree| (*tree).clone())
         .or_else(|| {
-            read_cache(&cache_path_in(config_dir))
+            read_cache(&cache_path_in_for(kind, config_dir))
                 .ok()
                 .flatten()
                 .map(|cache| cache.tree)
         })
         .ok_or_else(|| "媒体树尚未初始化".to_owned())?;
-    let mut cache = read_cache(&cache_path_in(config_dir))
+    let mut cache = read_cache(&cache_path_in_for(kind, config_dir))
         .ok()
         .flatten()
         .unwrap_or_else(|| LibraryCache {
             version: CACHE_VERSION,
-            prefs: prefs(),
+            prefs: prefs_for(kind),
             films: Vec::new(),
             tree: tree.clone(),
         });
@@ -1085,13 +1200,13 @@ pub fn commit_children(
     for poster in &fetched.posters {
         poster_by_remote_id.insert(poster.film_id.as_str(), poster);
     }
-    let poster_dir = poster_dir_in(config_dir);
+    let poster_dir = poster_dir_in_for(kind, config_dir);
     let _ = fs::create_dir_all(&poster_dir);
     let mut cache_films = std::mem::take(&mut cache.films);
     let mut posters_rgba: Vec<(String, PosterRgba)> = Vec::new();
     let mut poster_warning: Option<String> = None;
     for remote in &fetched.films {
-        let film_id = format!("jellyfin-{}", remote.id);
+        let film_id = kind.film_id(&remote.id);
         let decoded = poster_by_remote_id
             .get(remote.id.as_str())
             .and_then(|poster| decode_poster_rgba(&poster.bytes).map(|rgba| (poster, rgba)));
@@ -1112,13 +1227,13 @@ pub fn commit_children(
             continue;
         }
         let index = cache_films.len();
-        cache_films.push(remote_to_cached(remote, index, poster_file));
+        cache_films.push(remote_to_cached(kind, remote, index, poster_file));
     }
     let films: Vec<Film> = cache_films.iter().map(cached_to_film).collect();
     let missing_poster_ids: Vec<String> = fetched
         .films
         .iter()
-        .map(|remote| format!("jellyfin-{}", remote.id))
+        .map(|remote| kind.film_id(&remote.id))
         .filter(|film_id| {
             cache_films
                 .iter()
@@ -1132,12 +1247,12 @@ pub fn commit_children(
         films: cache_films,
         tree: tree.clone(),
     };
-    let warning = write_json_atomic(&cache_path_in(config_dir), &new_cache)
+    let warning = write_json_atomic(&cache_path_in_for(kind, config_dir), &new_cache)
         .err()
         .map(|err| format!("保存片库缓存失败：{err}"))
         .or(poster_warning);
-    set_runtime_tree(tree);
-    update_connected_count(films.len());
+    set_runtime_tree(kind, tree);
+    update_connected_count_for(kind, films.len());
     Ok(ChildrenInstalled {
         films,
         posters: posters_rgba,
@@ -1215,20 +1330,25 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
 
 /// 清除磁盘上的 Jellyfin 凭据、片库缓存与海报，并清空运行时。
 pub fn clear_saved(config_dir: &Path) -> Result<(), String> {
+    clear_saved_for(ServerKind::Jellyfin, config_dir)
+}
+
+/// 按服务器类型清除凭据槽位、片库缓存与海报目录，并清空对应运行时（不影响另一台服务器）。
+pub fn clear_saved_for(kind: ServerKind, config_dir: &Path) -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
-    if let Err(err) = remove_token_from(config_dir) {
+    if let Err(err) = remove_token_from_for(kind, config_dir) {
         errors.push(err);
     }
-    if let Err(err) = remove_file_if_exists(&cache_path_in(config_dir)) {
+    if let Err(err) = remove_file_if_exists(&cache_path_in_for(kind, config_dir)) {
         errors.push(format!("删除片库缓存失败：{err}"));
     }
-    let poster_dir = poster_dir_in(config_dir);
+    let poster_dir = poster_dir_in_for(kind, config_dir);
     if poster_dir.exists() {
         if let Err(err) = fs::remove_dir_all(&poster_dir) {
             errors.push(format!("删除海报缓存失败：{err}"));
         }
     }
-    reset_runtime();
+    reset_runtime_for(kind);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -1265,10 +1385,11 @@ pub fn store_frame_thumbnail(
     if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
         return Err("首帧缩略图尺寸无效".to_owned());
     }
-    let mut cache = read_cache(&cache_path_in(config_dir))
+    let kind = ServerKind::from_film_id(film_id);
+    let mut cache = read_cache(&cache_path_in_for(kind, config_dir))
         .map_err(|err| format!("读取片库缓存失败：{err}"))?
         .ok_or_else(|| "片库缓存尚未初始化".to_owned())?;
-    let poster_dir = poster_dir_in(config_dir);
+    let poster_dir = poster_dir_in_for(kind, config_dir);
     let index = cache
         .films
         .iter()
@@ -1295,15 +1416,23 @@ pub fn store_frame_thumbnail(
         .map_err(|err| format!("保存首帧缩略图失败：{err}"))?;
     cache.films[index].poster_file = Some(file_name);
     cache.films[index].img = PLACEHOLDER_IMAGE.to_owned();
-    write_json_atomic(&cache_path_in(config_dir), &cache)
+    write_json_atomic(&cache_path_in_for(kind, config_dir), &cache)
         .map_err(|err| format!("写入片库缓存失败：{err}"))?;
     Ok(poster)
 }
 
 /// 已加载文件夹中仍缺封面的直接子影片（film_id, 流地址），供进入文件夹时后台抽帧。
 pub fn folder_missing_poster_streams(parent_id: &str) -> Vec<(String, String)> {
+    folder_missing_poster_streams_for(ServerKind::Jellyfin, parent_id)
+}
+
+/// 按服务器类型查找已加载文件夹里仍缺封面的直接子影片。
+pub fn folder_missing_poster_streams_for(
+    kind: ServerKind,
+    parent_id: &str,
+) -> Vec<(String, String)> {
     let children = {
-        let runtime = lock_read();
+        let runtime = lock_read(kind);
         let Some(tree) = runtime.tree.as_ref() else {
             return Vec::new();
         };
@@ -1321,7 +1450,7 @@ pub fn folder_missing_poster_streams(parent_id: &str) -> Vec<(String, String)> {
     if children.is_empty() {
         return Vec::new();
     }
-    let Ok(Some(cache)) = read_cache(&cache_path_in(&config_dir())) else {
+    let Ok(Some(cache)) = read_cache(&cache_path_in_for(kind, &config_dir())) else {
         return Vec::new();
     };
     cache
@@ -1333,21 +1462,31 @@ pub fn folder_missing_poster_streams(parent_id: &str) -> Vec<(String, String)> {
 }
 
 pub fn prepare_startup(configured: &JellyfinPrefs, config_dir: &Path) -> StartupLibrary {
+    prepare_startup_for(ServerKind::Jellyfin, configured, config_dir)
+}
+
+/// 按服务器类型执行启动恢复（Jellyfin / Emby 各自的凭据槽位、缓存与海报目录）。
+pub fn prepare_startup_for(
+    kind: ServerKind,
+    configured: &JellyfinPrefs,
+    config_dir: &Path,
+) -> StartupLibrary {
     let prefs = configured.clone().normalized();
-    let token = load_token_from(config_dir);
+    let token = load_token_from_for(kind, config_dir);
     let mut warning: Option<String> = None;
 
     if !prefs.is_configured() {
-        let mut guard = lock_write();
+        let mut guard = lock_write(kind);
         guard.prefs = prefs;
         guard.token = None;
         guard.status = JellyfinStatus::Unconfigured;
+        guard.tree = None;
         return StartupLibrary::default();
     }
     if token.is_none() {
         let server = host_display(&prefs.server_url);
         {
-            let mut guard = lock_write();
+            let mut guard = lock_write(kind);
             guard.prefs = prefs;
             guard.token = None;
             guard.status = JellyfinStatus::NeedsAuth {
@@ -1364,11 +1503,11 @@ pub fn prepare_startup(configured: &JellyfinPrefs, config_dir: &Path) -> Startup
     let mut films: Vec<Film> = Vec::new();
     let mut posters: Vec<(String, PosterRgba)> = Vec::new();
     let mut tree = LibraryTree::default();
-    match read_cache(&cache_path_in(config_dir)) {
+    match read_cache(&cache_path_in_for(kind, config_dir)) {
         Ok(Some(cache)) if cache.prefs.server_url.trim() == prefs.server_url.trim() => {
             films = cache.films.iter().map(cached_to_film).collect();
             tree = cache.tree;
-            let poster_dir = poster_dir_in(config_dir);
+            let poster_dir = poster_dir_in_for(kind, config_dir);
             for cached in &cache.films {
                 let Some(file) = cached.poster_file.as_deref() else {
                     continue;
@@ -1381,7 +1520,12 @@ pub fn prepare_startup(configured: &JellyfinPrefs, config_dir: &Path) -> Startup
             }
         }
         Ok(_) => {}
-        Err(err) => warning = Some(format!("Jellyfin 片库缓存已损坏，将展示演示条目：{err}")),
+        Err(err) => {
+            warning = Some(format!(
+                "{} 片库缓存已损坏，将展示演示条目：{err}",
+                kind.display_name()
+            ))
+        }
     }
     let count = films.len();
     let status = JellyfinStatus::Connected {
@@ -1390,7 +1534,7 @@ pub fn prepare_startup(configured: &JellyfinPrefs, config_dir: &Path) -> Startup
         count,
     };
     {
-        let mut guard = lock_write();
+        let mut guard = lock_write(kind);
         guard.prefs = prefs;
         guard.token = token;
         guard.status = status.clone();
@@ -1429,8 +1573,13 @@ pub fn config_dir() -> PathBuf {
 
 /// 当前活动来源使用 Jellyfin 真实片库时，为远程直连地址附加鉴权请求头。
 pub fn source_with_auth(url: &str) -> MediaSource {
+    source_with_auth_for(ServerKind::Jellyfin, url)
+}
+
+/// 按服务器类型为远程直连地址附加令牌请求头（只对同源地址附加，避免把令牌发给第三方）。
+pub fn source_with_auth_for(kind: ServerKind, url: &str) -> MediaSource {
     let source = MediaSource::parse(url);
-    let runtime = lock_read();
+    let runtime = lock_read(kind);
     let Some(token) = runtime.token.clone() else {
         return source;
     };
@@ -1453,4 +1602,9 @@ pub fn source_with_token_header(url: &str, token: &str) -> MediaSource {
 /// 若配置目录下存在旧海报文件，返回其目录路径（供清理与验收）。
 pub fn poster_directory(config_dir: &Path) -> PathBuf {
     poster_dir_in(config_dir)
+}
+
+/// 指定服务器类型的海报目录路径。
+pub fn poster_directory_for(kind: ServerKind, config_dir: &Path) -> PathBuf {
+    poster_dir_in_for(kind, config_dir)
 }

@@ -47,6 +47,8 @@ pub struct AppConfig {
     pub credential_slots: BTreeMap<String, String>,
     /// Jellyfin 连接的非敏感信息（服务器地址、用户名、用户 ID、登录方式）；密钥存独立凭据文件。
     pub jellyfin: JellyfinPrefs,
+    /// Emby 连接的非敏感信息（与 Jellyfin 分开保存，P4）。
+    pub emby: JellyfinPrefs,
 }
 
 impl Default for AppConfig {
@@ -67,6 +69,7 @@ impl Default for AppConfig {
             recent_scan_dir: None,
             credential_slots: BTreeMap::new(),
             jellyfin: JellyfinPrefs::default(),
+            emby: JellyfinPrefs::default(),
         }
     }
 }
@@ -103,6 +106,7 @@ impl AppConfig {
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty());
         self.jellyfin = std::mem::take(&mut self.jellyfin).normalized();
+        self.emby = std::mem::take(&mut self.emby).normalized();
         self
     }
 }

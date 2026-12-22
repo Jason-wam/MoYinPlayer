@@ -1401,6 +1401,7 @@ fn sample_outcome(server_url: &str, token: &str) -> FetchOutcome {
         poster_url: None,
     };
     FetchOutcome {
+        kind: moban_player::media::jellyfin::ServerKind::Jellyfin,
         server_url: server_url.to_owned(),
         username: "Alice".to_owned(),
         user_id: "user-1".to_owned(),

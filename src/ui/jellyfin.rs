@@ -11,7 +11,7 @@ use eframe::egui::{
 use crate::icons::Icon;
 use crate::media::jellyfin::JellyfinAuthMode;
 use crate::model::playback::{JellyfinDialog, JellyfinField, JellyfinMessageKind, PlaybackAction};
-use crate::model::plugin::{self, SourceId};
+use crate::model::plugin;
 use crate::theme;
 use crate::ui::draw::{self, HAlign, View};
 
@@ -156,10 +156,20 @@ pub fn draw(v: &mut View, screen: Rect) {
         theme::ACCENT,
     );
     let title_x = icon_tile.right() + 12.0;
-    let title = draw::layout(&p, "Jellyfin 连接", theme::semibold(17.0), theme::INK, 0.8);
+    let dialog_name = dialog.server_name();
+    let title = draw::layout(
+        &p,
+        &format!("{dialog_name} 连接"),
+        theme::semibold(17.0),
+        theme::INK,
+        0.8,
+    );
     p.galley(Pos2::new(title_x, panel.top() + 12.0), title, theme::INK);
-    let subtitle = "JELLYFIN CONNECTION · 同步电影库并直连播放";
-    let sub_g = draw::layout(&p, subtitle, theme::mono(9.5), theme::INK_4, 1.1);
+    let subtitle = format!(
+        "{} CONNECTION · 同步电影库并直连播放",
+        dialog_name.to_uppercase()
+    );
+    let sub_g = draw::layout(&p, &subtitle, theme::mono(9.5), theme::INK_4, 1.1);
     p.galley(Pos2::new(title_x, panel.top() + 36.0), sub_g, theme::INK_4);
 
     let (close_hover, close_clicked) = v.click("jellyfin-close", l.close);
@@ -287,7 +297,7 @@ pub fn draw(v: &mut View, screen: Rect) {
                 JellyfinField::Username,
                 rect,
                 "用户名",
-                "Jellyfin 用户名",
+                &format!("{dialog_name} 用户名"),
                 &dialog.username,
                 false,
             );
@@ -434,15 +444,16 @@ pub fn draw(v: &mut View, screen: Rect) {
         Pos2::new(panel.left() + PAD_X, panel.bottom() - 16.0 - 15.0),
         Vec2::new(panel.width() - PAD_X * 2.0, 15.0),
     );
-    let source_note = if plugin::is_enabled(SourceId::Jellyfin) {
+    let source_note = if plugin::is_enabled(dialog.source) {
         "凭据只写入本机用户目录的 credentials.json（仅当前用户可读），不会写入 state.json。"
+            .to_owned()
     } else {
-        "Jellyfin 插件当前已停用，可在片库插件面板重新启用。"
+        format!("{dialog_name} 插件当前已停用，可在片库插件面板重新启用。")
     };
     draw::galley_in(
         &p,
         foot_rect,
-        draw::layout(&p, source_note, theme::regular(10.5), theme::INK_4, 0.0),
+        draw::layout(&p, &source_note, theme::regular(10.5), theme::INK_4, 0.0),
         theme::INK_4,
         HAlign::Left,
     );

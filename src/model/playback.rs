@@ -10,7 +10,7 @@ use super::film::{self, chapter_at, format_clock, Chapter, Film, AUDIO_PLACEHOLD
 use super::jellyfin::{self, JellyfinStatus};
 use super::library::{LibraryCategory, LibraryEntry, LibraryOverlay};
 use super::plugin::{self, SourceId};
-use crate::media::jellyfin::{normalize_server_url, JellyfinAuthMode};
+use crate::media::jellyfin::{normalize_server_url, JellyfinAuthMode, ServerKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SideTab {
@@ -181,9 +181,11 @@ impl JellyfinFormMessage {
     }
 }
 
-/// Jellyfin 连接配置表单（模态）。密码 / API Key 只存在于内存草稿中，不回填、不写入 state.json。
+/// 媒体服务器连接配置表单（模态，Jellyfin / Emby 共用）。密码 / API Key 只存在于内存草稿中，不回填、不写入 state.json。
 #[derive(Clone, Debug, PartialEq)]
 pub struct JellyfinDialog {
+    /// 对话框所属来源（Jellyfin / Emby），决定文案、校验与提交目标。
+    pub source: SourceId,
     pub auth_mode: JellyfinAuthMode,
     pub server: String,
     pub username: String,
@@ -195,9 +197,16 @@ pub struct JellyfinDialog {
 }
 
 impl JellyfinDialog {
+    /// 打开 Jellyfin 连接对话框（保持 P3 以来的调用方式）。
     pub fn from_runtime() -> Self {
-        let prefs = jellyfin::prefs();
-        let status = jellyfin::status();
+        Self::for_source(SourceId::Jellyfin)
+    }
+
+    /// 为指定媒体服务器来源打开连接对话框。
+    pub fn for_source(source: SourceId) -> Self {
+        let kind = source.server_kind().unwrap_or(ServerKind::Jellyfin);
+        let prefs = jellyfin::prefs_for(kind);
+        let status = jellyfin::status_for(kind);
         let message = match &status {
             JellyfinStatus::Connected { count, .. } if *count > 0 => Some(
                 JellyfinFormMessage::success(format!("已连接 · 已同步 {count} 部影片")),
@@ -219,6 +228,7 @@ impl JellyfinDialog {
             JellyfinField::Secret
         };
         Self {
+            source,
             auth_mode: prefs.auth_mode,
             server: prefs.server_url,
             username: prefs.username,
@@ -227,6 +237,16 @@ impl JellyfinDialog {
             message,
             focus: Some(focus),
         }
+    }
+
+    /// 所属服务器类型（Jellyfin / Emby）。
+    pub fn server_kind(&self) -> ServerKind {
+        self.source.server_kind().unwrap_or(ServerKind::Jellyfin)
+    }
+
+    /// 所属服务器展示名（Jellyfin / Emby）。
+    pub fn server_name(&self) -> &'static str {
+        self.server_kind().display_name()
     }
 
     /// 表单标题下的输入框占位文案（API Key 模式隐藏用户名）。
@@ -238,8 +258,11 @@ impl JellyfinDialog {
     }
 
     pub fn secret_placeholder(&self) -> &'static str {
+        let name = self.server_name();
         match self.auth_mode {
+            JellyfinAuthMode::Password if name == "Emby" => "Emby 密码",
             JellyfinAuthMode::Password => "Jellyfin 密码",
+            JellyfinAuthMode::ApiKey if name == "Emby" => "Emby API 密钥",
             JellyfinAuthMode::ApiKey => "Jellyfin API 密钥",
         }
     }
@@ -249,7 +272,9 @@ impl JellyfinDialog {
         if self.busy {
             return "正在连接…";
         }
-        if self.secret.trim().is_empty() && jellyfin::status() != JellyfinStatus::Unconfigured {
+        if self.secret.trim().is_empty()
+            && jellyfin::status_for(self.server_kind()) != JellyfinStatus::Unconfigured
+        {
             "同步片库"
         } else {
             "测试并同步"
@@ -511,6 +536,7 @@ impl PlaybackState {
             recent_scan_dir: None,
             credential_slots: std::collections::BTreeMap::new(),
             jellyfin: jellyfin::prefs(),
+            emby: jellyfin::prefs_for(ServerKind::Emby),
         }
     }
 
@@ -742,7 +768,7 @@ impl PlaybackState {
         let Some(current) = films.get(current_index) else {
             return Vec::new();
         };
-        if film::active_source() == crate::model::plugin::SourceId::Jellyfin {
+        if film::active_source().server_kind().is_some() {
             if let Some(ids) = jellyfin::sibling_film_ids(current.id) {
                 let queue: Vec<usize> = films
                     .iter()
@@ -1080,7 +1106,11 @@ impl PlaybackState {
                         // toggle 已在全局注册表里把当前来源切回本地片库，这里重建片库相关状态。
                         self.rebuild_for_library();
                         self.plugin_hint = None;
-                        if source == SourceId::Jellyfin {
+                        if self
+                            .jellyfin_dialog
+                            .as_ref()
+                            .is_some_and(|dialog| dialog.source == source)
+                        {
                             self.jellyfin_dialog = None;
                         }
                         self.show_toast(format!("已停用 {}，已切回本地片库", source.name()), now);
@@ -1088,7 +1118,11 @@ impl PlaybackState {
                         if self.plugin_hint == Some(source) {
                             self.plugin_hint = None;
                         }
-                        if source == SourceId::Jellyfin {
+                        if self
+                            .jellyfin_dialog
+                            .as_ref()
+                            .is_some_and(|dialog| dialog.source == source)
+                        {
                             self.jellyfin_dialog = None;
                         }
                         self.show_toast(format!("{}：已停用", source.name()), now);
@@ -1102,13 +1136,12 @@ impl PlaybackState {
                 } else if !plugin::is_enabled(source) {
                     self.plugin_hint = Some(source);
                     self.show_toast(format!("请先启用 {} 插件", source.name()), now);
-                } else if source == SourceId::Jellyfin {
+                } else if source == SourceId::Jellyfin || source == SourceId::Emby {
                     self.plugin_hint = None;
-                    self.jellyfin_dialog = Some(JellyfinDialog::from_runtime());
+                    self.jellyfin_dialog = Some(JellyfinDialog::for_source(source));
                 } else {
                     self.plugin_hint = Some(source);
                     let msg = match source {
-                        SourceId::Emby => "Emby 连接配置将在 P4 接入",
                         SourceId::Bilibili => "Bilibili 扫码登录将在 P5 接入",
                         _ => "该来源已内置",
                     };
@@ -1166,6 +1199,7 @@ impl PlaybackState {
                 let username = dialog.username.trim().to_owned();
                 let secret = dialog.secret.trim().to_owned();
                 let mode = dialog.auth_mode;
+                let kind = dialog.server_kind();
                 let mut error: Option<(String, JellyfinField)> = None;
                 if server.is_empty() {
                     error = Some(("请填写服务器地址".to_owned(), JellyfinField::Server));
@@ -1174,7 +1208,7 @@ impl PlaybackState {
                 } else if mode == JellyfinAuthMode::Password && username.is_empty() {
                     error = Some(("请填写用户名".to_owned(), JellyfinField::Username));
                 } else if secret.is_empty()
-                    && jellyfin::reusable_session(&server, &username, mode).is_none()
+                    && jellyfin::reusable_session_for(kind, &server, &username, mode).is_none()
                 {
                     let msg = if mode == JellyfinAuthMode::Password {
                         "请填写密码"

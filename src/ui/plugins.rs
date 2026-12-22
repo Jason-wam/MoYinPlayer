@@ -260,8 +260,8 @@ pub fn draw(v: &mut View, screen: Rect) {
     let hint = match hint_source {
         Some(source) if plugin::is_enabled(source) => source.setup_hint(),
         Some(source) => match source {
-            SourceId::Jellyfin => "请先启用 Jellyfin 插件，即可在 P3 接入服务器连接配置。",
-            SourceId::Emby => "请先启用 Emby 插件，即可在 P4 接入服务器连接配置。",
+            SourceId::Jellyfin => "请先启用 Jellyfin 插件，即可接入服务器连接配置。",
+            SourceId::Emby => "请先启用 Emby 插件，即可接入服务器连接配置。",
             SourceId::Bilibili => "请先启用 Bilibili 插件，即可在 P5 接入扫码登录。",
             SourceId::Local => "本地片库始终启用，可扫描本机文件夹并离线播放。",
         },

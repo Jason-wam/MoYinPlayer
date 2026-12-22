@@ -30,6 +30,15 @@ impl SourceId {
         }
     }
 
+    /// 在线媒体服务器来源对应的协议类型（本地 / Bilibili 返回 None）。
+    pub const fn server_kind(self) -> Option<crate::media::jellyfin::ServerKind> {
+        match self {
+            Self::Jellyfin => Some(crate::media::jellyfin::ServerKind::Jellyfin),
+            Self::Emby => Some(crate::media::jellyfin::ServerKind::Emby),
+            _ => None,
+        }
+    }
+
     pub const fn is_local(self) -> bool {
         matches!(self, Self::Local)
     }
@@ -107,7 +116,7 @@ impl SourceId {
         match self {
             Self::Local => "本地片库始终启用，可扫描本机文件夹并离线播放。",
             Self::Jellyfin => "填写服务器地址与账号（或 API Key），测试连接后同步电影库并直连播放；凭据仅保存在本机用户目录。",
-            Self::Emby => "连接配置将在 P4 接入：复用媒体服务器插件，连接 Emby 并拉取片库。",
+            Self::Emby => "填写服务器地址与账号（或 API Key），测试连接后同步电影库并直连播放；凭据仅保存在本机用户目录。",
             Self::Bilibili => {
                 "扫码登录将在 P5 接入：生成二维码并轮询登录状态，同步收藏与稍后再看。"
             }
@@ -202,6 +211,31 @@ pub fn reset() {
     }
 }
 
+/// 媒体服务器（Jellyfin / Emby）完整状态行文案。
+fn describe_server_status(status: super::jellyfin::JellyfinStatus) -> String {
+    match status {
+        super::jellyfin::JellyfinStatus::Connected {
+            server,
+            username,
+            count,
+        } => {
+            if count > 0 {
+                if username.trim().is_empty() || username == "API Key" {
+                    format!("已连接 · {server} · {count} 部影片")
+                } else {
+                    format!("已连接 · {server} · {count} 部影片 · {username}")
+                }
+            } else {
+                format!("已连接 · {server} · 尚未同步片库")
+            }
+        }
+        super::jellyfin::JellyfinStatus::NeedsAuth { server } => {
+            format!("已启用 · {server} · 登录已过期")
+        }
+        super::jellyfin::JellyfinStatus::Unconfigured => "已启用 · 未配置连接".to_owned(),
+    }
+}
+
 /// 左栏与卡片状态行短文案。
 pub fn status_short(source: SourceId) -> &'static str {
     if !is_enabled(source) {
@@ -214,7 +248,13 @@ pub fn status_short(source: SourceId) -> &'static str {
             super::jellyfin::JellyfinStatus::NeedsAuth { .. } => "需登录",
             super::jellyfin::JellyfinStatus::Unconfigured => "待配置",
         },
-        SourceId::Emby => "待配置",
+        SourceId::Emby => {
+            match super::jellyfin::status_for(crate::media::jellyfin::ServerKind::Emby) {
+                super::jellyfin::JellyfinStatus::Connected { .. } => "已连接",
+                super::jellyfin::JellyfinStatus::NeedsAuth { .. } => "需登录",
+                super::jellyfin::JellyfinStatus::Unconfigured => "待配置",
+            }
+        }
         SourceId::Bilibili => "未登录",
     }
 }
@@ -233,28 +273,10 @@ pub fn status_detail(source: SourceId) -> String {
                 "已启用 · 演示片库".to_owned()
             }
         }
-        SourceId::Jellyfin => match super::jellyfin::status() {
-            super::jellyfin::JellyfinStatus::Connected {
-                server,
-                username,
-                count,
-            } => {
-                if count > 0 {
-                    if username.trim().is_empty() || username == "API Key" {
-                        format!("已连接 · {server} · {count} 部影片")
-                    } else {
-                        format!("已连接 · {server} · {count} 部影片 · {username}")
-                    }
-                } else {
-                    format!("已连接 · {server} · 尚未同步片库")
-                }
-            }
-            super::jellyfin::JellyfinStatus::NeedsAuth { server } => {
-                format!("已启用 · {server} · 登录已过期")
-            }
-            super::jellyfin::JellyfinStatus::Unconfigured => "已启用 · 未配置连接".to_owned(),
-        },
-        SourceId::Emby => format!("已启用 · 待配置 · {} 接入", source.stage()),
+        SourceId::Jellyfin => describe_server_status(super::jellyfin::status()),
+        SourceId::Emby => describe_server_status(super::jellyfin::status_for(
+            crate::media::jellyfin::ServerKind::Emby,
+        )),
         SourceId::Bilibili => format!("已启用 · 未登录 · {} 接入", source.stage()),
     }
 }

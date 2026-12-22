@@ -14,7 +14,7 @@ use crate::assets::Assets;
 use crate::media::engine::MediaEngine;
 use crate::media::jellyfin::{
     self as jellyfin_media, FetchRequest, FetchedChildren, JellyfinAuthMode, JellyfinClient,
-    JellyfinError, LazyConnectOutcome, DEFAULT_TIMEOUT as JELLYFIN_TIMEOUT,
+    JellyfinError, LazyConnectOutcome, ServerKind, DEFAULT_TIMEOUT as JELLYFIN_TIMEOUT,
 };
 use crate::media::scan::{self, ScanOutcome};
 use crate::media::source::{self as media_source, MediaSource};
@@ -45,6 +45,7 @@ enum ScanResult {
 }
 
 struct JellyfinJob {
+    kind: ServerKind,
     generation: u64,
     join: Option<JoinHandle<()>>,
     rx: Receiver<(u64, Result<LazyConnectOutcome, JellyfinError>)>,
@@ -66,6 +67,7 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 按需加载单个文件夹子项的后台任务。
 struct JellyfinChildrenJob {
+    kind: ServerKind,
     generation: u64,
     parent_id: String,
     join: Option<JoinHandle<()>>,
@@ -73,17 +75,49 @@ struct JellyfinChildrenJob {
 }
 
 struct StartupJellyfinConnect {
+    kind: ServerKind,
     server: String,
     username: String,
     auth_mode: JellyfinAuthMode,
     secret: String,
 }
 
-fn media_source_for(film: &film::Film) -> MediaSource {
-    if film::active_source() == SourceId::Jellyfin {
-        jellyfin::source_with_auth(film.path)
+/// 媒体服务器协议类型对应的片库来源。
+fn source_for_kind(kind: ServerKind) -> SourceId {
+    match kind {
+        ServerKind::Jellyfin => SourceId::Jellyfin,
+        ServerKind::Emby => SourceId::Emby,
+    }
+}
+
+/// 从环境变量读取某个服务器的自动连接信息（Jellyfin 沿用 `SHUTTER_JELLYFIN_*`，Emby 为 `SHUTTER_EMBY_*`）。
+fn startup_server_from_env(kind: ServerKind, prefix: &str) -> Option<StartupJellyfinConnect> {
+    let server = non_empty_env(&format!("{prefix}_SERVER"))?;
+    if let Some(api_key) = non_empty_env(&format!("{prefix}_API_KEY")) {
+        Some(StartupJellyfinConnect {
+            kind,
+            server,
+            username: non_empty_env(&format!("{prefix}_USERNAME")).unwrap_or_default(),
+            auth_mode: JellyfinAuthMode::ApiKey,
+            secret: api_key,
+        })
     } else {
-        MediaSource::parse(film.path)
+        let secret = non_empty_env(&format!("{prefix}_PASSWORD"))?;
+        Some(StartupJellyfinConnect {
+            kind,
+            server,
+            username: non_empty_env(&format!("{prefix}_USERNAME")).unwrap_or_default(),
+            auth_mode: JellyfinAuthMode::Password,
+            secret,
+        })
+    }
+}
+
+fn media_source_for(film: &film::Film) -> MediaSource {
+    match film::active_source() {
+        SourceId::Jellyfin => jellyfin::source_with_auth(film.path),
+        SourceId::Emby => jellyfin::source_with_auth_for(ServerKind::Emby, film.path),
+        _ => MediaSource::parse(film.path),
     }
 }
 
@@ -112,6 +146,7 @@ pub struct ShutterApp {
     recent_scan_dir: Option<String>,
     credential_slots: BTreeMap<String, String>,
     jellyfin_prefs: JellyfinPrefs,
+    emby_prefs: JellyfinPrefs,
     jellyfin_job: Option<JellyfinJob>,
     jellyfin_generation: u64,
     jellyfin_children_job: Option<JellyfinChildrenJob>,
@@ -121,7 +156,7 @@ pub struct ShutterApp {
     jellyfin_frame_attempted: HashSet<String>,
     jellyfin_failed_folders: HashSet<String>,
     startup_jellyfin: Option<StartupJellyfinConnect>,
-    activate_jellyfin_after_connect: bool,
+    activate_after_connect: Option<ServerKind>,
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -143,23 +178,41 @@ impl ShutterApp {
             .unwrap_or_else(config::config_dir);
         let loaded = config::load_from(&config_path);
 
-        // Jellyfin：先恢复凭据与片库缓存，再构建播放状态，保证缓存的真实片库直接生效。
-        let startup_lib = jellyfin::prepare_startup(&loaded.config.jellyfin, &config_root);
-        if matches!(
-            startup_lib.status,
-            jellyfin::JellyfinStatus::Connected { .. }
-        ) {
-            film::install_source_library(SourceId::Jellyfin, startup_lib.films.clone());
-            for (film_id, poster) in &startup_lib.posters {
-                assets.set_thumbnail(
-                    &cc.egui_ctx,
-                    film_id,
-                    poster.width as u32,
-                    poster.height as u32,
-                    &poster.rgba,
-                );
+        // 媒体服务器（Jellyfin / Emby）：先恢复凭据与片库缓存，再构建播放状态，保证缓存的真实片库直接生效。
+        let startup_libs = [
+            (
+                SourceId::Jellyfin,
+                jellyfin::prepare_startup_for(
+                    ServerKind::Jellyfin,
+                    &loaded.config.jellyfin,
+                    &config_root,
+                ),
+            ),
+            (
+                SourceId::Emby,
+                jellyfin::prepare_startup_for(ServerKind::Emby, &loaded.config.emby, &config_root),
+            ),
+        ];
+        for (source, startup_lib) in &startup_libs {
+            if matches!(
+                startup_lib.status,
+                jellyfin::JellyfinStatus::Connected { .. }
+            ) {
+                film::install_source_library(*source, startup_lib.films.clone());
+                for (film_id, poster) in &startup_lib.posters {
+                    assets.set_thumbnail(
+                        &cc.egui_ctx,
+                        film_id,
+                        poster.width as u32,
+                        poster.height as u32,
+                        &poster.rgba,
+                    );
+                }
             }
         }
+        let startup_warning = startup_libs
+            .iter()
+            .find_map(|(_, startup_lib)| startup_lib.warning.clone());
         let state = PlaybackState::from_config(&loaded.config);
 
         // 验收/调试用：`SHUTTER_SCAN_DIR` 自动扫描目录；`SHUTTER_REMOTE_URL` 直接打开网络串流；
@@ -167,24 +220,8 @@ impl ShutterApp {
         // `SHUTTER_AUTOPLAY=1` 自动播放第一部。
         let env_scan = non_empty_env("SHUTTER_SCAN_DIR").map(PathBuf::from);
         let startup_remote = non_empty_env("SHUTTER_REMOTE_URL");
-        let startup_jellyfin = non_empty_env("SHUTTER_JELLYFIN_SERVER").and_then(|server| {
-            if let Some(api_key) = non_empty_env("SHUTTER_JELLYFIN_API_KEY") {
-                Some(StartupJellyfinConnect {
-                    server,
-                    username: non_empty_env("SHUTTER_JELLYFIN_USERNAME").unwrap_or_default(),
-                    auth_mode: JellyfinAuthMode::ApiKey,
-                    secret: api_key,
-                })
-            } else {
-                let secret = non_empty_env("SHUTTER_JELLYFIN_PASSWORD")?;
-                Some(StartupJellyfinConnect {
-                    server,
-                    username: non_empty_env("SHUTTER_JELLYFIN_USERNAME").unwrap_or_default(),
-                    auth_mode: JellyfinAuthMode::Password,
-                    secret,
-                })
-            }
-        });
+        let startup_jellyfin = startup_server_from_env(ServerKind::Jellyfin, "SHUTTER_JELLYFIN")
+            .or_else(|| startup_server_from_env(ServerKind::Emby, "SHUTTER_EMBY"));
         let recent_scan_dir = loaded.config.recent_scan_dir.clone();
         let startup_scan = if startup_remote.is_some() || startup_jellyfin.is_some() {
             None
@@ -201,7 +238,8 @@ impl ShutterApp {
         let pending_autoplay = std::env::var("SHUTTER_AUTOPLAY").ok().as_deref() == Some("1");
         let credential_slots = loaded.config.credential_slots.clone();
         let jellyfin_prefs = loaded.config.jellyfin.clone();
-        let config_warning = loaded.warning.or(startup_lib.warning);
+        let emby_prefs = loaded.config.emby.clone();
+        let config_warning = loaded.warning.or(startup_warning);
         Self {
             assets,
             state,
@@ -227,6 +265,7 @@ impl ShutterApp {
             recent_scan_dir,
             credential_slots,
             jellyfin_prefs,
+            emby_prefs,
             jellyfin_job: None,
             jellyfin_generation: 0,
             jellyfin_children_job: None,
@@ -236,7 +275,7 @@ impl ShutterApp {
             jellyfin_frame_attempted: HashSet::new(),
             jellyfin_failed_folders: HashSet::new(),
             startup_jellyfin,
-            activate_jellyfin_after_connect: false,
+            activate_after_connect: None,
         }
     }
 
@@ -258,8 +297,9 @@ impl ShutterApp {
             self.start_remote_stream(url, &ctx);
         }
         if let Some(startup) = self.startup_jellyfin.take() {
-            self.activate_jellyfin_after_connect = true;
+            self.activate_after_connect = Some(startup.kind);
             self.start_jellyfin_connect(
+                startup.kind,
                 FetchRequest {
                     server_url: startup.server,
                     username: startup.username,
@@ -318,6 +358,7 @@ impl ShutterApp {
         cfg.recent_scan_dir = self.recent_scan_dir.clone();
         cfg.credential_slots = self.credential_slots.clone();
         cfg.jellyfin = self.jellyfin_prefs.clone();
+        cfg.emby = self.emby_prefs.clone();
         let ids: std::collections::BTreeSet<&str> = film::library().iter().map(|f| f.id).collect();
         for (id, pos) in &self.saved_config.positions {
             if !ids.contains(id.as_str()) {
@@ -510,13 +551,14 @@ impl ShutterApp {
         }
     }
 
-    fn start_jellyfin_connect(&mut self, request: FetchRequest, ctx: &Context) {
+    fn start_jellyfin_connect(&mut self, kind: ServerKind, request: FetchRequest, ctx: &Context) {
+        let name = kind.display_name();
         if self.jellyfin_job.is_some() {
             if let Some(dialog) = self.state.jellyfin_dialog.as_mut() {
                 dialog.busy = false;
                 dialog.message = Some(JellyfinFormMessage::info("正在连接，请稍候…"));
             }
-            self.toast("正在连接 Jellyfin，请稍候…", ctx);
+            self.toast(format!("正在连接 {name}，请稍候…"), ctx);
             return;
         }
         self.jellyfin_generation = self.jellyfin_generation.wrapping_add(1);
@@ -526,17 +568,33 @@ impl ShutterApp {
         let join = std::thread::Builder::new()
             .name("shutter-jellyfin".to_owned())
             .spawn(move || {
-                let result = jellyfin_media::connect_views(&request);
+                let result = jellyfin_media::connect_views_for(kind, &request);
                 let _ = tx.send((generation, result));
                 ctx_for_thread.request_repaint();
             })
             .ok();
         self.jellyfin_job = Some(JellyfinJob {
+            kind,
             generation,
             join,
             rx,
         });
         ctx.request_repaint();
+    }
+
+    /// 指定服务器类型当前保存的连接偏好。
+    fn server_prefs(&self, kind: ServerKind) -> &JellyfinPrefs {
+        match kind {
+            ServerKind::Jellyfin => &self.jellyfin_prefs,
+            ServerKind::Emby => &self.emby_prefs,
+        }
+    }
+
+    fn set_server_prefs(&mut self, kind: ServerKind, prefs: JellyfinPrefs) {
+        match kind {
+            ServerKind::Jellyfin => self.jellyfin_prefs = prefs,
+            ServerKind::Emby => self.emby_prefs = prefs,
+        }
     }
 
     /// 丢弃正在进行的 Jellyfin 后台任务的结果归属（网络线程会在超时内自行结束）。
@@ -558,25 +616,31 @@ impl ShutterApp {
     }
 
     /// 进入某个文件夹时，为其中仍没有海报的影片在后台用 FFmpeg 从流地址抽首帧。
-    fn ensure_folder_frames(&mut self, ctx: &Context, parent_id: &str) {
+    fn ensure_folder_frames(&mut self, ctx: &Context, kind: ServerKind, parent_id: &str) {
         if self.jellyfin_frame_job.is_some() || self.jellyfin_frame_attempted.contains(parent_id) {
             return;
         }
-        let tasks: Vec<(String, String)> = jellyfin::folder_missing_poster_streams(parent_id);
+        let tasks: Vec<(String, String)> =
+            jellyfin::folder_missing_poster_streams_for(kind, parent_id);
         self.jellyfin_frame_attempted.insert(parent_id.to_owned());
         if tasks.is_empty() {
             return;
         }
-        self.start_jellyfin_frame_job(ctx, tasks);
+        self.start_jellyfin_frame_job(ctx, kind, tasks);
     }
 
     /// 启动后台抽帧任务；一次最多处理 24 部，避免大文件夹瞬间压满网络。
-    fn start_jellyfin_frame_job(&mut self, ctx: &Context, all_tasks: Vec<(String, String)>) {
+    fn start_jellyfin_frame_job(
+        &mut self,
+        ctx: &Context,
+        kind: ServerKind,
+        all_tasks: Vec<(String, String)>,
+    ) {
         self.cancel_jellyfin_frame_job();
-        let Some(token) = jellyfin::token() else {
+        let Some(token) = jellyfin::token_for(kind) else {
             return;
         };
-        let server = jellyfin::prefs().server_url;
+        let server = jellyfin::prefs_for(kind).server_url;
         let tasks: Vec<(String, String)> = all_tasks.into_iter().take(MAX_FRAME_FRAMES).collect();
         if tasks.is_empty() {
             return;
@@ -612,7 +676,8 @@ impl ShutterApp {
                     let Some((film_id, url)) = task else {
                         break;
                     };
-                    let result = jellyfin_media::extract_stream_thumb(
+                    let result = jellyfin_media::extract_stream_thumb_for(
+                        kind,
                         &server,
                         &url,
                         &token,
@@ -691,6 +756,7 @@ impl ShutterApp {
         let Some(job) = self.jellyfin_job.as_ref() else {
             return;
         };
+        let job_kind = job.kind;
         let job_generation = job.generation;
         let received = match job.rx.try_recv() {
             Ok(message) => Some(message),
@@ -714,34 +780,46 @@ impl ShutterApp {
             return;
         }
         match result {
-            Ok(outcome) => self.apply_jellyfin_outcome(outcome, ctx),
-            Err(err) => self.apply_jellyfin_failure(&err, ctx),
+            Ok(outcome) => self.apply_jellyfin_outcome(job_kind, outcome, ctx),
+            Err(err) => self.apply_jellyfin_failure(job_kind, &err, ctx),
         }
     }
 
-    fn apply_jellyfin_outcome(&mut self, outcome: LazyConnectOutcome, ctx: &Context) {
+    fn apply_jellyfin_outcome(
+        &mut self,
+        kind: ServerKind,
+        outcome: LazyConnectOutcome,
+        ctx: &Context,
+    ) {
+        let name = kind.display_name();
+        let source = source_for_kind(kind);
         let config_root = self.config_root();
         let view_count = outcome.views.len();
         let installed = jellyfin::commit_lazy_views(&config_root, &outcome);
         self.jellyfin_failed_folders.clear();
         let count = installed.films.len();
-        self.jellyfin_prefs = installed.prefs.clone();
+        self.set_server_prefs(kind, installed.prefs.clone());
         self.credential_slots.insert(
-            jellyfin::CREDENTIAL_SLOT_KEY.to_owned(),
-            jellyfin::CREDENTIAL_REF.to_owned(),
+            kind.namespace().to_owned(),
+            kind.credential_ref().to_owned(),
         );
-        film::install_source_library(SourceId::Jellyfin, installed.films);
+        film::install_source_library(source, installed.films);
 
         let should_activate =
-            self.activate_jellyfin_after_connect || film::active_source() == SourceId::Jellyfin;
-        self.activate_jellyfin_after_connect = false;
+            self.activate_after_connect == Some(kind) || film::active_source() == source;
+        self.activate_after_connect = None;
         if should_activate {
             let previous = self.state.capture_config();
-            crate::model::plugin::set_active(SourceId::Jellyfin);
+            crate::model::plugin::set_active(source);
             self.reload_library_state(&previous);
         }
 
-        if let Some(dialog) = self.state.jellyfin_dialog.as_mut() {
+        if let Some(dialog) = self
+            .state
+            .jellyfin_dialog
+            .as_mut()
+            .filter(|dialog| dialog.source == source)
+        {
             dialog.busy = false;
             dialog.secret.clear();
             dialog.focus = None;
@@ -750,10 +828,10 @@ impl ShutterApp {
             )));
         }
         if let Some(warning) = installed.storage_warning {
-            self.toast(format!("Jellyfin 已连接，但{warning}"), ctx);
+            self.toast(format!("{name} 已连接，但{warning}"), ctx);
         } else {
             self.toast(
-                format!("Jellyfin 已连接：{view_count} 个媒体库 · 已加载 {count} 部示例影片"),
+                format!("{name} 已连接：{view_count} 个媒体库 · 已加载 {count} 部示例影片"),
                 ctx,
             );
         }
@@ -772,13 +850,13 @@ impl ShutterApp {
         if self.jellyfin_job.is_some() || !self.state.library.open {
             return;
         }
-        if film::active_source() != SourceId::Jellyfin {
+        let Some(kind) = film::active_source().server_kind() else {
             return;
-        }
+        };
         let Some(target) = self.state.library.jellyfin_path.last().cloned() else {
             return;
         };
-        let Some(tree) = jellyfin::library_tree() else {
+        let Some(tree) = jellyfin::library_tree_for(kind) else {
             return;
         };
         let Some(node) = tree.find(&target) else {
@@ -788,7 +866,7 @@ impl ShutterApp {
             return;
         }
         if node.loaded {
-            self.ensure_folder_frames(ctx, &target);
+            self.ensure_folder_frames(ctx, kind, &target);
             return;
         }
         if self.jellyfin_failed_folders.contains(&target) {
@@ -799,10 +877,10 @@ impl ShutterApp {
             let _ = job;
             return;
         }
-        let Some(token) = jellyfin::token() else {
+        let Some(token) = jellyfin::token_for(kind) else {
             return;
         };
-        let prefs = jellyfin::prefs();
+        let prefs = jellyfin::prefs_for(kind);
         self.jellyfin_children_generation = self.jellyfin_children_generation.wrapping_add(1);
         let generation = self.jellyfin_children_generation;
         let parent_id = target.clone();
@@ -813,13 +891,14 @@ impl ShutterApp {
         let join = std::thread::Builder::new()
             .name("shutter-jellyfin-folder".to_owned())
             .spawn(move || {
-                let result = JellyfinClient::with_timeout(&server, JELLYFIN_TIMEOUT)
+                let result = JellyfinClient::with_kind(&server, kind, JELLYFIN_TIMEOUT)
                     .and_then(|client| client.fetch_children(&token, &user_id, &parent_id, 500));
                 let _ = tx.send((generation, parent_id, result));
                 ctx_for_thread.request_repaint();
             })
             .ok();
         self.jellyfin_children_job = Some(JellyfinChildrenJob {
+            kind,
             generation,
             parent_id: target,
             join,
@@ -832,6 +911,7 @@ impl ShutterApp {
         let Some(job) = self.jellyfin_children_job.as_ref() else {
             return;
         };
+        let job_kind = job.kind;
         let job_generation = job.generation;
         let received = match job.rx.try_recv() {
             Ok(message) => Some(message),
@@ -855,6 +935,10 @@ impl ShutterApp {
         if generation != self.jellyfin_children_generation {
             return;
         }
+        let fetched_kind = match &result {
+            Ok(fetched) => fetched.kind,
+            Err(_) => job_kind,
+        };
         match result {
             Ok(fetched) => {
                 let config_root = self.config_root();
@@ -870,7 +954,10 @@ impl ShutterApp {
                                 &poster.rgba,
                             );
                         }
-                        film::install_source_library(SourceId::Jellyfin, installed.films);
+                        film::install_source_library(
+                            source_for_kind(fetched_kind),
+                            installed.films,
+                        );
                         if let Some(warning) = installed.storage_warning {
                             self.toast(warning, ctx);
                         }
@@ -885,9 +972,9 @@ impl ShutterApp {
                 self.jellyfin_failed_folders.insert(parent_id);
                 let message = err.user_message();
                 if err.is_auth() {
-                    let _ = jellyfin::remove_token_from(&self.config_root());
-                    jellyfin::mark_needs_auth();
-                    self.credential_slots.remove(jellyfin::CREDENTIAL_SLOT_KEY);
+                    let _ = jellyfin::remove_token_from_for(job_kind, &self.config_root());
+                    jellyfin::mark_needs_auth_for(job_kind);
+                    self.credential_slots.remove(job_kind.namespace());
                 }
                 self.toast(format!("加载文件夹失败：{message}"), ctx);
             }
@@ -895,15 +982,22 @@ impl ShutterApp {
         ctx.request_repaint();
     }
 
-    fn apply_jellyfin_failure(&mut self, err: &JellyfinError, ctx: &Context) {
-        self.activate_jellyfin_after_connect = false;
+    fn apply_jellyfin_failure(&mut self, kind: ServerKind, err: &JellyfinError, ctx: &Context) {
+        let name = kind.display_name();
+        let source = source_for_kind(kind);
+        self.activate_after_connect = None;
         let message = err.user_message();
         if err.is_auth() {
-            let _ = jellyfin::remove_token_from(&self.config_root());
-            jellyfin::mark_needs_auth();
-            self.credential_slots.remove(jellyfin::CREDENTIAL_SLOT_KEY);
+            let _ = jellyfin::remove_token_from_for(kind, &self.config_root());
+            jellyfin::mark_needs_auth_for(kind);
+            self.credential_slots.remove(kind.namespace());
         }
-        if let Some(dialog) = self.state.jellyfin_dialog.as_mut() {
+        if let Some(dialog) = self
+            .state
+            .jellyfin_dialog
+            .as_mut()
+            .filter(|dialog| dialog.source == source)
+        {
             dialog.busy = false;
             dialog.focus = Some(if dialog.server.trim().is_empty() {
                 crate::model::playback::JellyfinField::Server
@@ -916,7 +1010,7 @@ impl ShutterApp {
             });
             dialog.message = Some(JellyfinFormMessage::error(message.clone()));
         }
-        self.toast(format!("Jellyfin 连接失败：{message}"), ctx);
+        self.toast(format!("{name} 连接失败：{message}"), ctx);
     }
 
     /// 安装 / 清除 Jellyfin 片库后重建当前播放状态，保留用户偏好、进度与已打开的面板 / 对话框。
@@ -937,22 +1031,29 @@ impl ShutterApp {
         self.sync_film_meta();
     }
 
-    fn clear_jellyfin_connection(&mut self, ctx: &Context) {
+    fn clear_jellyfin_connection(&mut self, kind: ServerKind, ctx: &Context) {
+        let name = kind.display_name();
+        let source = source_for_kind(kind);
         self.abandon_jellyfin_job();
-        self.activate_jellyfin_after_connect = false;
+        self.activate_after_connect = None;
         let config_root = self.config_root();
-        if let Err(err) = jellyfin::clear_saved(&config_root) {
-            self.toast(format!("清除 Jellyfin 连接失败：{err}"), ctx);
+        if let Err(err) = jellyfin::clear_saved_for(kind, &config_root) {
+            self.toast(format!("清除 {name} 连接失败：{err}"), ctx);
             return;
         }
         let previous = self.state.capture_config();
-        self.jellyfin_prefs = JellyfinPrefs::default();
-        self.credential_slots.remove(jellyfin::CREDENTIAL_SLOT_KEY);
-        film::uninstall_source_library(SourceId::Jellyfin);
-        if film::active_source() == SourceId::Jellyfin {
+        self.set_server_prefs(kind, JellyfinPrefs::default());
+        self.credential_slots.remove(kind.namespace());
+        film::uninstall_source_library(source);
+        if film::active_source() == source {
             self.reload_library_state(&previous);
         }
-        if let Some(dialog) = self.state.jellyfin_dialog.as_mut() {
+        if let Some(dialog) = self
+            .state
+            .jellyfin_dialog
+            .as_mut()
+            .filter(|dialog| dialog.source == source)
+        {
             dialog.secret.clear();
             dialog.busy = false;
             dialog.focus = None;
@@ -960,7 +1061,7 @@ impl ShutterApp {
             dialog.username.clear();
             dialog.message = Some(JellyfinFormMessage::info("已清除保存的连接"));
         }
-        self.toast("已清除 Jellyfin 连接与本地缓存", ctx);
+        self.toast(format!("已清除 {name} 连接与本地缓存"), ctx);
         ctx.request_repaint();
     }
 
@@ -1234,8 +1335,9 @@ impl ShutterApp {
                 if !dialog.busy {
                     return;
                 }
+                let kind = dialog.server_kind();
                 if self.jellyfin_job.is_some() {
-                    self.toast("正在连接 Jellyfin，请稍候…", ctx);
+                    self.toast(format!("正在连接 {}，请稍候…", kind.display_name()), ctx);
                     return;
                 }
                 let server = dialog.server.trim().to_owned();
@@ -1243,7 +1345,7 @@ impl ShutterApp {
                 let mode = dialog.auth_mode;
                 let secret = dialog.secret.trim().to_owned();
                 let (secret_opt, reuse_token, user_id) = if secret.is_empty() {
-                    match jellyfin::reusable_session(&server, &username, mode) {
+                    match jellyfin::reusable_session_for(kind, &server, &username, mode) {
                         Some((token, user_id)) => (None, Some(token), user_id),
                         None => {
                             let message = if mode == JellyfinAuthMode::Password {
@@ -1260,9 +1362,10 @@ impl ShutterApp {
                         }
                     }
                 } else {
-                    (Some(secret), None, self.jellyfin_prefs.user_id.clone())
+                    (Some(secret), None, self.server_prefs(kind).user_id.clone())
                 };
                 self.start_jellyfin_connect(
+                    kind,
                     FetchRequest {
                         server_url: server,
                         username,
@@ -1277,10 +1380,16 @@ impl ShutterApp {
             }
             PlaybackAction::CloseJellyfinDialog => {
                 self.abandon_jellyfin_job();
-                self.activate_jellyfin_after_connect = false;
+                self.activate_after_connect = None;
             }
             PlaybackAction::ClearJellyfinConnection => {
-                self.clear_jellyfin_connection(ctx);
+                let kind = self
+                    .state
+                    .jellyfin_dialog
+                    .as_ref()
+                    .map(|dialog| dialog.server_kind())
+                    .unwrap_or(ServerKind::Jellyfin);
+                self.clear_jellyfin_connection(kind, ctx);
             }
             PlaybackAction::PlayLibraryFilm(index) => {
                 if self.real_mode() && *index == self.state.current {

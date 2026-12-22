@@ -186,12 +186,17 @@ fn playback_source_switch_rebuilds_state_and_keeps_preferences() {
     assert_eq!(state.plugin_hint, None);
     state.apply(PlaybackAction::CloseJellyfinDialog, 7.25);
     assert!(state.jellyfin_dialog.is_none());
+    // P4：Emby 已复用媒体服务器连接对话框
     state.apply(PlaybackAction::OpenPluginSetup(SourceId::Emby), 7.3);
-    assert_eq!(state.plugin_hint, Some(SourceId::Emby));
-    assert_eq!(
-        state.active_toast(7.3).unwrap().message,
-        "Emby 连接配置将在 P4 接入"
-    );
+    assert_eq!(state.plugin_hint, None);
+    let emby_dialog = state
+        .jellyfin_dialog
+        .as_ref()
+        .expect("启用 Emby 后点击配置连接应打开连接对话框");
+    assert_eq!(emby_dialog.source, SourceId::Emby);
+    assert_eq!(emby_dialog.server_name(), "Emby");
+    state.apply(PlaybackAction::CloseJellyfinDialog, 7.35);
+    assert!(state.jellyfin_dialog.is_none());
     state.apply(PlaybackAction::OpenPluginSetup(SourceId::Bilibili), 7.4);
     assert_eq!(state.plugin_hint, Some(SourceId::Bilibili));
     assert_eq!(

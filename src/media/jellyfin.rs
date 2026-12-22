@@ -47,7 +47,83 @@ impl JellyfinAuthMode {
     }
 }
 
-/// Jellyfin 客户端错误（`user_message()` 直接用于界面提示，不含令牌 / 密码）。
+/// 支持的远程媒体服务器类型：Jellyfin 与 Emby（P4）共用同一套 API 协议与实现。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerKind {
+    #[default]
+    Jellyfin,
+    Emby,
+}
+
+impl ServerKind {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "Jellyfin",
+            Self::Emby => "Emby",
+        }
+    }
+
+    /// `Authorization` 请求头使用的认证方案（Emby 使用 `Emby`，Jellyfin 使用 `MediaBrowser`）。
+    pub const fn auth_scheme(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "MediaBrowser",
+            Self::Emby => "Emby",
+        }
+    }
+
+    /// 本地影片 id 前缀（`jellyfin-<id>` / `emby-<id>`）。
+    pub const fn film_id_prefix(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "jellyfin",
+            Self::Emby => "emby",
+        }
+    }
+
+    pub fn film_id(self, remote_id: &str) -> String {
+        format!("{}-{remote_id}", self.film_id_prefix())
+    }
+
+    /// 凭据槽位 / 缓存命名空间（`jellyfin` / `emby`）。
+    pub const fn namespace(self) -> &'static str {
+        self.film_id_prefix()
+    }
+
+    /// `state.json` 中凭据槽位引用名（只存非敏感引用，不存 token）。
+    pub const fn credential_ref(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "jellyfin:default",
+            Self::Emby => "emby:default",
+        }
+    }
+
+    /// 片库缓存文件名（各自独立，切换来源互不覆盖）。
+    pub const fn cache_file(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "jellyfin_library.json",
+            Self::Emby => "emby_library.json",
+        }
+    }
+
+    /// 海报缓存目录名。
+    pub const fn poster_dir(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "jellyfin-posters",
+            Self::Emby => "emby-posters",
+        }
+    }
+
+    /// 从本地影片 id 反推所属服务器类型（非 `emby-` 前缀一律归 Jellyfin）。
+    pub fn from_film_id(film_id: &str) -> Self {
+        if film_id.starts_with("emby-") {
+            Self::Emby
+        } else {
+            Self::Jellyfin
+        }
+    }
+}
+
+/// Jellyfin / Emby 客户端错误（`user_message()` 直接用于界面提示，不含令牌 / 密码）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum JellyfinError {
     /// 表单或连接参数不合法（含登录失败）。
@@ -172,6 +248,7 @@ pub struct FetchRequest {
 /// 鉴权 + 拉取片库 + 下载海报的完整结果。
 #[derive(Clone, Debug)]
 pub struct FetchOutcome {
+    pub kind: ServerKind,
     pub server_url: String,
     pub username: String,
     pub user_id: String,
@@ -187,6 +264,7 @@ pub struct FetchOutcome {
 /// 快速连接结果：只包含鉴权信息、媒体库分类与少量首屏影片（不递归拉取整个片库）。
 #[derive(Clone, Debug)]
 pub struct LazyConnectOutcome {
+    pub kind: ServerKind,
     pub server_url: String,
     pub username: String,
     pub user_id: String,
@@ -199,6 +277,7 @@ pub struct LazyConnectOutcome {
 /// 按需加载的某个文件夹直接子项。
 #[derive(Clone, Debug)]
 pub struct FetchedChildren {
+    pub kind: ServerKind,
     pub parent_id: String,
     pub films: Vec<RemoteFilm>,
     pub nodes: Vec<RemoteNode>,
@@ -209,7 +288,10 @@ pub struct FetchedChildren {
 
 #[derive(Clone)]
 pub struct JellyfinClient {
+    kind: ServerKind,
     base_url: String,
+    /// 实际发送 API 请求的前缀：Jellyfin 为 base_url；Emby 在未带路径前缀时补 `/emby`。
+    api_base: String,
     agent: ureq::Agent,
 }
 
@@ -219,18 +301,52 @@ impl JellyfinClient {
     }
 
     pub fn with_timeout(server_url: &str, timeout: Duration) -> Result<Self, JellyfinError> {
+        Self::with_kind(server_url, ServerKind::Jellyfin, timeout)
+    }
+
+    /// 按服务器类型创建客户端（Jellyfin / Emby）。
+    pub fn with_kind(
+        server_url: &str,
+        kind: ServerKind,
+        timeout: Duration,
+    ) -> Result<Self, JellyfinError> {
         let base_url = normalize_server_url(server_url)?;
+        let api_base = match kind {
+            ServerKind::Jellyfin => base_url.clone(),
+            // Emby 的 REST API 挂在 `/emby` 下；用户只填 `http://host:8096` 时自动补全，
+            // 已带路径（如 `http://host:8096/emby` 或反向代理前缀）则原样使用。
+            ServerKind::Emby => {
+                let after_scheme = base_url
+                    .split_once("://")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or("");
+                if after_scheme.contains('/') {
+                    base_url.clone()
+                } else {
+                    format!("{base_url}/emby")
+                }
+            }
+        };
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(timeout)
             .timeout_read(timeout)
             .timeout_write(timeout)
             .user_agent(&format!("{CLIENT_NAME}/{CLIENT_VERSION}"))
             .build();
-        Ok(Self { base_url, agent })
+        Ok(Self {
+            kind,
+            base_url,
+            api_base,
+            agent,
+        })
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn kind(&self) -> ServerKind {
+        self.kind
     }
 
     /// 用户名 / 密码登录：`POST /Users/AuthenticateByName`。
@@ -400,7 +516,7 @@ impl JellyfinClient {
                         parent_id: Some(parent_id.to_owned()),
                         name,
                         kind,
-                        film_id: Some(format!("jellyfin-{id}")),
+                        film_id: Some(self.kind.film_id(&id)),
                         index_number,
                     });
                     films.push(remote);
@@ -436,6 +552,7 @@ impl JellyfinClient {
             .collect();
         let (posters, poster_failures) = download_posters(self, token, &jobs);
         Ok(FetchedChildren {
+            kind: self.kind,
             parent_id: parent_id.to_owned(),
             films,
             nodes,
@@ -537,7 +654,7 @@ impl JellyfinClient {
                         parent_id,
                         name,
                         kind,
-                        film_id: Some(format!("jellyfin-{id}")),
+                        film_id: Some(self.kind.film_id(&id)),
                         index_number,
                     });
                     films.push(remote);
@@ -593,7 +710,7 @@ impl JellyfinClient {
             .request("GET", url)
             .set("Accept", "image/jpeg,image/png,image/*")
             .set("X-Emby-Token", token)
-            .set("Authorization", &media_browser_auth(Some(token)));
+            .set("Authorization", &media_browser_auth(self.kind, Some(token)));
         match req.call() {
             Ok(resp) => {
                 let mut bytes = Vec::new();
@@ -623,7 +740,7 @@ impl JellyfinClient {
         let raw_name = item
             .name
             .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| format!("Jellyfin 影片 {id}"));
+            .unwrap_or_else(|| format!("{} 影片 {id}", self.kind.display_name()));
         let is_episode = item
             .item_type
             .as_deref()
@@ -703,7 +820,7 @@ impl JellyfinClient {
         let spec = if width > 0 && height > 0 {
             format!("{} · {width}×{height} · {fps}", codec.to_uppercase())
         } else {
-            "Jellyfin 直连 · 自适应码流".to_owned()
+            format!("{} 直连 · 自适应码流", self.kind.display_name())
         };
         let resolution = short_resolution(width, height).to_owned();
         let audio = audio_stream
@@ -749,7 +866,7 @@ impl JellyfinClient {
         let id = encode_path_segment(item_id);
         format!(
             "{}/Videos/{id}/stream?static=true&mediaSourceId={id}",
-            self.base_url
+            self.api_base
         )
     }
 
@@ -767,7 +884,7 @@ impl JellyfinClient {
         {
             return Some(format!(
                 "{}/Items/{id}/Images/Backdrop/0?tag={}&maxWidth=960&quality=85",
-                self.base_url,
+                self.api_base,
                 encode_path_segment(tag)
             ));
         }
@@ -777,7 +894,7 @@ impl JellyfinClient {
         }
         Some(format!(
             "{}/Items/{id}/Images/Primary?tag={}&maxWidth=640&quality=88",
-            self.base_url,
+            self.api_base,
             encode_path_segment(tag)
         ))
     }
@@ -789,12 +906,12 @@ impl JellyfinClient {
         token: Option<&str>,
         body: Option<(&str, &str)>,
     ) -> Result<String, JellyfinError> {
-        let url = format!("{}{}", self.base_url, path);
+        let url = format!("{}{}", self.api_base, path);
         let mut req = self
             .agent
             .request(method, &url)
             .set("Accept", "application/json")
-            .set("Authorization", &media_browser_auth(token));
+            .set("Authorization", &media_browser_auth(self.kind, token));
         if let Some(token) = token {
             req = req.set("X-Emby-Token", token);
         }
@@ -814,7 +931,8 @@ impl JellyfinClient {
                 Err(status_error(code, &text))
             }
             Err(ureq::Error::Transport(transport)) => Err(JellyfinError::Network(format!(
-                "无法连接 Jellyfin 服务器：{transport}"
+                "无法连接 {} 服务器：{transport}",
+                self.kind.display_name()
             ))),
         }
     }
@@ -829,12 +947,31 @@ pub fn extract_stream_thumb(
     timeout: Duration,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    extract_stream_thumb_for(
+        ServerKind::Jellyfin,
+        server_url,
+        stream_url,
+        token,
+        timeout,
+        cancel,
+    )
+}
+
+/// 按服务器类型带鉴权请求头打开视频流并解码首帧（Emby 使用 `Emby` 认证方案）。
+pub fn extract_stream_thumb_for(
+    kind: ServerKind,
+    server_url: &str,
+    stream_url: &str,
+    token: &str,
+    timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(u32, u32, Vec<u8>), String> {
     let base = server_url.trim_end_matches('/');
     let mut source = MediaSource::parse(stream_url);
     if !token.trim().is_empty() && stream_url.starts_with(base) {
         source = source
             .with_header("X-Emby-Token", token)
-            .with_header("Authorization", media_browser_auth(Some(token)));
+            .with_header("Authorization", media_browser_auth(kind, Some(token)));
     }
     probe::extract_source_thumb(&source, timeout, cancel)
 }
@@ -946,10 +1083,23 @@ fn authenticate_request(
     Ok((base_url, token, user_id, username))
 }
 
-/// 快速连接：鉴权 + 拉取 `/Views` 媒体库分类 + 少量首屏影片（不整库同步）。
+/// 快速连接（Jellyfin）：鉴权 + 拉取 `/Views` 媒体库分类 + 少量首屏影片（不整库同步）。
 pub fn connect_views(req: &FetchRequest) -> Result<LazyConnectOutcome, JellyfinError> {
-    let client = JellyfinClient::with_timeout(&req.server_url, req.timeout)?;
-    let (base_url, token, user_id, username) = authenticate_request(&client, req)?;
+    connect_views_for(ServerKind::Jellyfin, req)
+}
+
+/// 快速连接（按服务器类型）：鉴权 + 拉取 `/Views` 媒体库分类 + 少量首屏影片（不整库同步）。
+pub fn connect_views_for(
+    kind: ServerKind,
+    req: &FetchRequest,
+) -> Result<LazyConnectOutcome, JellyfinError> {
+    let client = JellyfinClient::with_kind(&req.server_url, kind, req.timeout)?;
+    let (base_url, token, mut user_id, username) = authenticate_request(&client, req)?;
+    if user_id.trim().is_empty() {
+        if let Some(resolved) = client.resolve_user_id(&token, &username) {
+            user_id = resolved;
+        }
+    }
     let views = client
         .fetch_views(&token, &user_id)
         .map_err(|err| match err {
@@ -981,6 +1131,7 @@ pub fn connect_views(req: &FetchRequest) -> Result<LazyConnectOutcome, JellyfinE
         return Err(JellyfinError::EmptyLibrary);
     }
     Ok(LazyConnectOutcome {
+        kind,
         server_url: base_url,
         username,
         user_id,
@@ -991,9 +1142,17 @@ pub fn connect_views(req: &FetchRequest) -> Result<LazyConnectOutcome, JellyfinE
     })
 }
 
-/// 完整连接流程：鉴权（或复用令牌校验）→ 拉取片库 → 并行下载海报（失败不影响影片列表）。
+/// 完整连接流程（Jellyfin）：鉴权（或复用令牌校验）→ 拉取片库 → 并行下载海报（失败不影响影片列表）。
 pub fn connect_and_fetch(req: &FetchRequest) -> Result<FetchOutcome, JellyfinError> {
-    let client = JellyfinClient::with_timeout(&req.server_url, req.timeout)?;
+    connect_and_fetch_for(ServerKind::Jellyfin, req)
+}
+
+/// 完整连接流程（按服务器类型）。
+pub fn connect_and_fetch_for(
+    kind: ServerKind,
+    req: &FetchRequest,
+) -> Result<FetchOutcome, JellyfinError> {
+    let client = JellyfinClient::with_kind(&req.server_url, kind, req.timeout)?;
     let (base_url, token, user_id, username) = authenticate_request(&client, req)?;
 
     let mut user_id = user_id;
@@ -1023,6 +1182,7 @@ pub fn connect_and_fetch(req: &FetchRequest) -> Result<FetchOutcome, JellyfinErr
     let (posters, poster_failures) = download_posters(&client, &token, &jobs);
 
     Ok(FetchOutcome {
+        kind,
         server_url: base_url,
         username,
         user_id,
@@ -1101,9 +1261,10 @@ fn item_kind(raw: Option<&str>) -> Option<RemoteNodeKind> {
     }
 }
 
-fn media_browser_auth(token: Option<&str>) -> String {
+fn media_browser_auth(kind: ServerKind, token: Option<&str>) -> String {
     let mut header = format!(
-        "MediaBrowser Client=\"{CLIENT_NAME}\", Device=\"MoBanPlayer\", DeviceId=\"shutter-desktop\", Version=\"{CLIENT_VERSION}\""
+        "{} Client=\"{CLIENT_NAME}\", Device=\"MoBanPlayer\", DeviceId=\"shutter-desktop\", Version=\"{CLIENT_VERSION}\"",
+        kind.auth_scheme()
     );
     if let Some(token) = token {
         header.push_str(&format!(", Token=\"{token}\""));

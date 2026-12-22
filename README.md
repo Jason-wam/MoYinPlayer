@@ -2,7 +2,7 @@
 
 Rust 编写的跨平台桌面视频播放器。界面基于 eframe/egui 自绘，媒体内核将以内嵌 FFmpeg 动态库的方式随客户端分发（不调用 `ffmpeg` / `ffprobe` 命令行）。
 
-当前进度：**S1–S5 UI 原型、M2 真实本地扫描 + 内嵌 FFmpeg 解码播放、P1 片库插件框架与来源管理 UI、P2 远程播放底座与本地持久化、P3 Jellyfin 真实连接与直连播放、P3.1 Jellyfin 完整片库（分页拉取 + 媒体库分类 + 文件夹浏览）与左栏对齐 / 播放徽章 / 队列封面圆角体验调整全部完成（2026-12-22，10 项）**。客户端可以扫描本机文件夹并真实播放本地视频（画面 + 声音 + 字幕），也可以用内嵌 FFmpeg 直接播放 HTTP(S) / RTSP / RTMP 网络串流；Jellyfin 来源已支持填写服务器地址与账号密码 / API Key、先拉取媒体库分类，进入文件夹时再按需分页加载子项（最多 500 页）并下载该批最多 48 张海报（无海报使用统一占位图）、按分类逐级浏览并搜索、重启恢复并携带令牌直连播放。Emby / Bilibili 仍为演示条目；下一步推荐 **P4 Emby 连接配置、片库拉取与直连播放**，等待确认。
+当前进度：**S1–S5 UI 原型、M2 真实本地扫描 + 内嵌 FFmpeg 解码播放、P1 片库插件框架与来源管理 UI、P2 远程播放底座与本地持久化、P3 Jellyfin 真实连接与直连播放、P3.1 Jellyfin 完整片库（分页拉取 + 媒体库分类 + 文件夹浏览）与左栏对齐 / 播放徽章 / 队列封面圆角体验调整、P4 Emby 连接配置、片库拉取与直连播放全部完成（2026-12-22，11 项）**。客户端可以扫描本机文件夹并真实播放本地视频（画面 + 声音 + 字幕），也可以用内嵌 FFmpeg 直接播放 HTTP(S) / RTSP / RTMP 网络串流；Jellyfin 来源已支持填写服务器地址与账号密码 / API Key、先拉取媒体库分类，进入文件夹时再按需分页加载子项（最多 500 页）并下载该批最多 48 张海报（无海报使用统一占位图）、按分类逐级浏览并搜索、重启恢复并携带令牌直连播放。Emby 来源已同样支持填写服务器地址与账号密码 / API Key、自动补全 `/emby` 前缀、按需加载媒体库分类与文件夹、直连播放并重启恢复（与 Jellyfin 使用同一套配置模态与协议实现，凭据 / 缓存 / 海报独立存放）。Bilibili 仍为演示条目；下一步推荐 **P5 Bilibili 扫码登录与个人片库**，等待确认。
 
 - 开发文档：[`docs/开发文档.md`](docs/开发文档.md)
 - 任务清单：[`docs/任务清单.md`](docs/任务清单.md)
@@ -30,10 +30,10 @@ cargo run --offline
 - 播放链路：打开 → 播放 / 暂停 → 进度拖动 seek → ±10 秒 → 倍速 → 切音轨 / 字幕 → 上一部 / 下一部；外挂同名 `.srt` 字幕自动加载。
 - 网络串流：内嵌 FFmpeg 可直接打开 `http://`、`https://`、`rtsp://`、`rtmp://` 地址并支持播放 / 暂停 / seek（服务器需支持 Range；带自定义请求头与 15s 超时的远程打开底座已为 Jellyfin / Emby 接入准备好）。
 - 配置持久化：`state.json` 保存在平台配置目录（macOS `~/Library/Application Support/MoBanPlayer`、Windows `%APPDATA%\MoBanPlayer`、Linux `$XDG_CONFIG_HOME/moban-player` 或 `~/.config/moban-player`），采用临时文件 + rename 原子写入；保存当前来源、插件启停、4 项设置、音量 / 静音 / 倍速、当前影片、逐片进度、收藏、书签与最近扫描目录；重启恢复来源与偏好，本地来源且最近扫描目录仍存在时自动重扫；文件损坏或版本不支持时回退默认并 Toast 提示，不会崩溃。
-- 片库来源：左栏「片库来源」可在本地 / Jellyfin / Emby / Bilibili 间切换，点「管理」打开「片库插件」面板启用 / 停用在线插件。Jellyfin 已接入真实连接：点「配置连接」打开配置模态，填写服务器地址与用户名 / 密码（或切换 API Key），「测试并同步」后先拉取媒体库分类与前 48 部示例影片，进入文件夹时按需分页加载子项并下载该批最多 48 张海报（无海报的视频进入文件夹后由内嵌 FFmpeg 从流地址后台抽首帧作为封面，跳过黑场；抽帧失败时显示统一占位封面）并切到 Jellyfin 真实来源，影片由内嵌 FFmpeg 携带 `X-Emby-Token` 直连播放；片库 Overlay 支持按媒体库分类逐级浏览文件夹 / 剧集 / 季 / 合集，带面包屑、返回按钮与搜索（有关键词时优先搜索）；支持刷新同步、清除连接与重启后从缓存恢复。令牌只写入配置目录下的独立 `credentials.json`（Unix 0600，不写入 `state.json`），片库缓存为 `jellyfin_library.json` 与 `jellyfin-posters/`。Emby（2 部演示片）与 Bilibili（2 部演示片）仍为演示条目，真实接入将在 P4 / P5 完成。
-- 验收 / 调试环境变量：`SHUTTER_CONFIG_DIR=<目录>` 覆盖配置目录；`SHUTTER_SCAN_DIR=<目录>` 启动时自动扫描该目录；`SHUTTER_REMOTE_URL=<URL>` 启动时连接网络串流；`SHUTTER_JELLYFIN_SERVER=<URL>` 搭配 `SHUTTER_JELLYFIN_USERNAME` + `SHUTTER_JELLYFIN_PASSWORD`（或 `SHUTTER_JELLYFIN_API_KEY`）启动时自动连接并同步 Jellyfin 片库、切到 Jellyfin 来源；再加 `SHUTTER_AUTOPLAY=1` 在扫描、串流或 Jellyfin 同步完成后自动播放第一部。
+- 片库来源：左栏「片库来源」可在本地 / Jellyfin / Emby / Bilibili 间切换，点「管理」打开「片库插件」面板启用 / 停用在线插件。Jellyfin 已接入真实连接：点「配置连接」打开配置模态，填写服务器地址与用户名 / 密码（或切换 API Key），「测试并同步」后先拉取媒体库分类与前 48 部示例影片，进入文件夹时按需分页加载子项并下载该批最多 48 张海报（无海报的视频进入文件夹后由内嵌 FFmpeg 从流地址后台抽首帧作为封面，跳过黑场；抽帧失败时显示统一占位封面）并切到 Jellyfin 真实来源，影片由内嵌 FFmpeg 携带 `X-Emby-Token` 直连播放；片库 Overlay 支持按媒体库分类逐级浏览文件夹 / 剧集 / 季 / 合集，带面包屑、返回按钮与搜索（有关键词时优先搜索）；支持刷新同步、清除连接与重启后从缓存恢复。令牌只写入配置目录下的独立 `credentials.json`（Unix 0600，不写入 `state.json`），片库缓存为 `jellyfin_library.json` 与 `jellyfin-posters/`。Emby 已接入真实连接：点「配置连接」打开同一套模态（标题与占位文案自动切换为 Emby），填写服务器地址（只填 `http://host:8096` 时自动补 `/emby` 前缀）与用户名 / 密码或 API Key，连接后按需加载并直连播放；凭据槽位 `emby:default`、缓存 `emby_library.json`、海报 `emby-posters/`，与 Jellyfin 完全独立。Bilibili（2 部演示片）仍为演示条目，真实接入将在 P5 完成。
+- 验收 / 调试环境变量：`SHUTTER_CONFIG_DIR=<目录>` 覆盖配置目录；`SHUTTER_SCAN_DIR=<目录>` 启动时自动扫描该目录；`SHUTTER_REMOTE_URL=<URL>` 启动时连接网络串流；`SHUTTER_JELLYFIN_SERVER=<URL>` 搭配 `SHUTTER_JELLYFIN_USERNAME` + `SHUTTER_JELLYFIN_PASSWORD`（或 `SHUTTER_JELLYFIN_API_KEY`）启动时自动连接并同步 Jellyfin 片库、切到 Jellyfin 来源；再加 `SHUTTER_AUTOPLAY=1` 在扫描、串流或 Jellyfin 同步完成后自动播放第一部；`SHUTTER_EMBY_SERVER=<URL>` 搭配 `SHUTTER_EMBY_USERNAME` + `SHUTTER_EMBY_PASSWORD`（或 `SHUTTER_EMBY_API_KEY`）自动连接并同步 Emby 片库、切到 Emby 来源。
 
-当前已知限制：倍速通过音频重采样实现（会变调）；音频设备不可用时自动回退静音 + 墙上时钟；字幕仅支持外挂 UTF-8 `.srt`（不含内嵌字幕流 / ASS 样式）；不生成自定义缩略图（使用首帧）；未做硬解 / 色彩管理 / 杜比视界；网络串流目前仅有环境变量验收入口，主界面输入框留待后续；Jellyfin 进入文件夹时按需加载并缓存；每批最多下载 48 张海报，其他没有海报的视频会在后台用内嵌 FFmpeg 带令牌从视频流抽首帧（跳过片头黑场/纯色帧）并持久化为封面，失败或未抽到前显示统一占位图、始终 `static` 直连不转码、缓存需手动点击「同步片库」刷新，凭据为 0600 普通文件而非系统钥匙串；真实外部 Jellyfin 服务器与 HTTPS 证书尚未实测（已通过本地 Mock HTTP 服务验证）；Emby / Bilibili 真实接入留待 P4 / P5；macOS 开发机依赖 `/opt/homebrew/lib`，随包分发 FFmpeg 动态库（Windows `.dll` / Linux `.so` / macOS `.dylib`）留给 M3 打包。
+当前已知限制：倍速通过音频重采样实现（会变调）；音频设备不可用时自动回退静音 + 墙上时钟；字幕仅支持外挂 UTF-8 `.srt`（不含内嵌字幕流 / ASS 样式）；不生成自定义缩略图（使用首帧）；未做硬解 / 色彩管理 / 杜比视界；网络串流目前仅有环境变量验收入口，主界面输入框留待后续；Jellyfin 进入文件夹时按需加载并缓存；每批最多下载 48 张海报，其他没有海报的视频会在后台用内嵌 FFmpeg 带令牌从视频流抽首帧（跳过片头黑场/纯色帧）并持久化为封面，失败或未抽到前显示统一占位图、始终 `static` 直连不转码、缓存需手动点击「同步片库」刷新，凭据为 0600 普通文件而非系统钥匙串；真实外部 Jellyfin 服务器与 HTTPS 证书尚未实测（已通过本地 Mock HTTP 服务验证）；Bilibili 真实接入留待 P5；macOS 开发机依赖 `/opt/homebrew/lib`，随包分发 FFmpeg 动态库（Windows `.dll` / Linux `.so` / macOS `.dylib`）留给 M3 打包。
 
 ## 打包（macOS）
 
@@ -77,6 +77,7 @@ tests/m2_real_ui.rs     M2 真实片库无头 UI 测试（动态浮层、队列�
 tests/p1_plugins.rs     P1 片库插件注册表、来源切换与插件面板无头 UI 测试
 tests/p2_config.rs      P2 配置持久化、原子写、损坏回退与播放状态捕获/恢复测试
 tests/p2_remote.rs      P2 远程媒体底座测试（本地 Range HTTP 服务、请求头、远程播放/暂停/seek、失败/超时/取消、网络串流 UI 文案）
+tests/p4_emby.rs        P4 Emby 测试（Mock Emby HTTP 服务、/emby 前缀与 Emby 认证方案、Jellyfin/Emby 运行期与缓存隔离、对话框与渲染）
 tests/p3_jellyfin.rs    P3 / P3.1 Jellyfin 测试（Mock Jellyfin HTTP 服务、鉴权/API Key/错误、凭据 0600 与缓存恢复、配置对话框、真实片库 UI、分页与媒体树、分类/文件夹浏览闭环、带鉴权头直连播放/seek）
 ```
 

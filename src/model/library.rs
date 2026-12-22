@@ -84,6 +84,12 @@ pub fn index_of(film: &Film) -> Option<usize> {
     film::library().iter().position(|item| item.id == film.id)
 }
 
+/// 当前活动媒体服务器来源（Jellyfin / Emby）的媒体树；非服务器来源返回 None。
+fn active_server_tree() -> Option<std::sync::Arc<jellyfin::LibraryTree>> {
+    let kind = plugin::active().server_kind()?;
+    jellyfin::library_tree_for(kind)
+}
+
 /// Overlay 结果列表中的一行：Jellyfin 浏览时可以是文件夹/媒体库，其余情况是影片。
 #[derive(Clone, Debug)]
 pub enum LibraryEntry {
@@ -228,18 +234,18 @@ impl LibraryOverlay {
         self.reveal = true;
     }
 
-    /// 当前是否处于 Jellyfin 媒体库/文件夹浏览（未输入搜索词且已有媒体树）。
+    /// 当前是否处于媒体服务器（Jellyfin / Emby）媒体库/文件夹浏览（未输入搜索词且已有媒体树）。
     pub fn jellyfin_browsing(&self) -> bool {
-        if !self.query.trim().is_empty() || plugin::active() != plugin::SourceId::Jellyfin {
+        if !self.query.trim().is_empty() || plugin::active().server_kind().is_none() {
             return false;
         }
-        jellyfin::library_tree().is_some_and(|tree| !tree.is_empty())
+        active_server_tree().is_some_and(|tree| !tree.is_empty())
     }
 
     /// 当前列表行：Jellyfin 浏览模式展示当前文件夹的子节点，其余模式展示搜索结果。
     pub fn entries(&self) -> Vec<LibraryEntry> {
         if self.jellyfin_browsing() {
-            let Some(tree) = jellyfin::library_tree() else {
+            let Some(tree) = active_server_tree() else {
                 return Vec::new();
             };
             let children = children_for_path(&tree, &self.jellyfin_path);
@@ -270,7 +276,7 @@ impl LibraryOverlay {
     /// 当前文件夹/根的面包屑：第一项是根「我的媒体」，随后每项附带对应路径。
     pub fn breadcrumb(&self) -> Vec<(Vec<String>, String)> {
         let mut path: Vec<(Vec<String>, String)> = vec![(Vec::new(), "我的媒体".to_owned())];
-        let Some(tree) = jellyfin::library_tree() else {
+        let Some(tree) = active_server_tree() else {
             return path;
         };
         let mut children: &[LibraryNode] = &tree.roots;
@@ -291,7 +297,7 @@ impl LibraryOverlay {
         if !self.jellyfin_browsing() {
             return false;
         }
-        let Some(tree) = jellyfin::library_tree() else {
+        let Some(tree) = active_server_tree() else {
             return false;
         };
         let Some(current) = node_for_path(&tree, &self.jellyfin_path) else {
@@ -305,7 +311,7 @@ impl LibraryOverlay {
         if !self.jellyfin_browsing() {
             return None;
         }
-        let tree = jellyfin::library_tree()?;
+        let tree = active_server_tree()?;
         let children = children_for_path(&tree, &self.jellyfin_path);
         let entries = children.len();
         let pending = children
