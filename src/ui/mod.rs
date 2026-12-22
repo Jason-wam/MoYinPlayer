@@ -1,5 +1,6 @@
 //! SHUTTER 主界面：环境光背景、三栏布局与（窄屏）单栏降级。
 
+pub mod bilibili;
 pub mod center;
 pub mod draw;
 pub mod jellyfin;
@@ -42,6 +43,10 @@ where
             }
             if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
                 actions.push(PlaybackAction::SubmitJellyfinConfig);
+            }
+        } else if state.bilibili_dialog.is_some() {
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                actions.push(PlaybackAction::CloseBilibiliDialog);
             }
         } else if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             actions.push(PlaybackAction::ClosePluginPanel);
@@ -192,7 +197,7 @@ where
         overlay::draw(&mut view, rect);
     }
     if state.plugins_open {
-        let dialog_open = state.jellyfin_dialog.is_some();
+        let dialog_open = state.jellyfin_dialog.is_some() || state.bilibili_dialog.is_some();
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);
         if dialog_open {
             view.blocked_rect = Some(rect);
@@ -202,6 +207,10 @@ where
     if state.plugins_open && state.jellyfin_dialog.is_some() {
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);
         jellyfin::draw(&mut view, rect);
+    }
+    if state.plugins_open && state.bilibili_dialog.is_some() {
+        let mut view = View::new(ui, assets, state, &mut actions, compact, now);
+        bilibili::draw(&mut view, rect);
     }
 
     let had_actions = !actions.is_empty();

@@ -484,6 +484,52 @@ pub fn remove_token_from_for(kind: ServerKind, config_dir: &Path) -> Result<(), 
     write_private_atomic(&path, text.as_bytes())
 }
 
+/// 通用凭据槽位写入（供 Bilibili 等来源复用同一份独立凭据文件；文件权限 0600）。
+pub(crate) fn save_credential_slot_in(
+    config_dir: &Path,
+    slot: &str,
+    value: &str,
+) -> Result<(), String> {
+    let path = credentials_path_in(config_dir);
+    let mut file = read_credential_file(&path);
+    file.version = CREDENTIALS_VERSION;
+    file.tokens.insert(slot.to_owned(), value.to_owned());
+    let mut text =
+        serde_json::to_string_pretty(&file).map_err(|err| format!("保存凭据失败：{err}"))?;
+    text.push('\n');
+    write_private_atomic(&path, text.as_bytes())
+}
+
+/// 通用凭据槽位读取。
+pub(crate) fn load_credential_slot_from(config_dir: &Path, slot: &str) -> Option<String> {
+    let path = credentials_path_in(config_dir);
+    read_credential_file(&path)
+        .tokens
+        .remove(slot)
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// 通用凭据槽位移除；槽位清空后删除凭据文件。
+pub(crate) fn remove_credential_slot_from(config_dir: &Path, slot: &str) -> Result<(), String> {
+    let path = credentials_path_in(config_dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut file = read_credential_file(&path);
+    file.tokens.remove(slot);
+    if file.tokens.is_empty() {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("清除凭据失败：{err}")),
+        };
+    }
+    let mut text =
+        serde_json::to_string_pretty(&file).map_err(|err| format!("保存凭据失败：{err}"))?;
+    text.push('\n');
+    write_private_atomic(&path, text.as_bytes())
+}
+
 pub fn credential_file_mode(config_dir: &Path) -> Option<u32> {
     #[cfg(unix)]
     {

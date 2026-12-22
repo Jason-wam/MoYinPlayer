@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::bilibili::BilibiliPrefs;
 use super::jellyfin::JellyfinPrefs;
 use super::playback::{Settings, RATES};
 use super::plugin::SourceId;
@@ -49,6 +50,8 @@ pub struct AppConfig {
     pub jellyfin: JellyfinPrefs,
     /// Emby 连接的非敏感信息（与 Jellyfin 分开保存，P4）。
     pub emby: JellyfinPrefs,
+    /// Bilibili 登录的非敏感信息（UID、昵称，P5）；Cookie 存独立凭据文件。
+    pub bilibili: BilibiliPrefs,
 }
 
 impl Default for AppConfig {
@@ -70,6 +73,7 @@ impl Default for AppConfig {
             credential_slots: BTreeMap::new(),
             jellyfin: JellyfinPrefs::default(),
             emby: JellyfinPrefs::default(),
+            bilibili: BilibiliPrefs::default(),
         }
     }
 }
@@ -107,6 +111,7 @@ impl AppConfig {
             .filter(|id| !id.is_empty());
         self.jellyfin = std::mem::take(&mut self.jellyfin).normalized();
         self.emby = std::mem::take(&mut self.emby).normalized();
+        self.bilibili = std::mem::take(&mut self.bilibili).normalized();
         self
     }
 }

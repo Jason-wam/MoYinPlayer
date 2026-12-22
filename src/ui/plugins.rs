@@ -120,7 +120,10 @@ pub fn draw(v: &mut View, screen: Rect) {
     let l = layout(screen);
     let panel = l.panel;
 
-    if v.state.jellyfin_dialog.is_none() && scrim_clicked(v.ui, screen, panel) {
+    if v.state.jellyfin_dialog.is_none()
+        && v.state.bilibili_dialog.is_none()
+        && scrim_clicked(v.ui, screen, panel)
+    {
         v.push(PlaybackAction::ClosePluginPanel);
     }
 
@@ -262,7 +265,7 @@ pub fn draw(v: &mut View, screen: Rect) {
         Some(source) => match source {
             SourceId::Jellyfin => "请先启用 Jellyfin 插件，即可接入服务器连接配置。",
             SourceId::Emby => "请先启用 Emby 插件，即可接入服务器连接配置。",
-            SourceId::Bilibili => "请先启用 Bilibili 插件，即可在 P5 接入扫码登录。",
+            SourceId::Bilibili => "请先启用 Bilibili 插件，即可打开扫码登录。",
             SourceId::Local => "本地片库始终启用，可扫描本机文件夹并离线播放。",
         },
         None => DEFAULT_HINT,

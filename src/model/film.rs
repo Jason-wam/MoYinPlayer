@@ -410,13 +410,16 @@ static RUNTIME_LIBRARY: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 static JELLYFIN_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 /// Emby 真实片库（P4）：与 Jellyfin 分开保存，切换来源时互不覆盖。
 static EMBY_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
+/// Bilibili 个人片库（P5）：登录并同步后安装，未登录时回退演示条目。
+static BILIBILI_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 
-/// 在线媒体服务器来源对应的真实片库槽位（非服务器来源返回 None）。
+/// 在线来源对应的真实片库槽位（本地来源返回 None）。
 fn server_runtime(source: SourceId) -> Option<&'static RwLock<Option<&'static [Film]>>> {
     match source {
         SourceId::Jellyfin => Some(&JELLYFIN_RUNTIME),
         SourceId::Emby => Some(&EMBY_RUNTIME),
-        _ => None,
+        SourceId::Bilibili => Some(&BILIBILI_RUNTIME),
+        SourceId::Local => None,
     }
 }
 /// 当前运行期片库是否来自网络串流（区分本地文件夹扫描与远程流）。
@@ -534,9 +537,13 @@ pub fn restore_demo_library() {
     if let Ok(mut guard) = EMBY_RUNTIME.write() {
         *guard = None;
     }
+    if let Ok(mut guard) = BILIBILI_RUNTIME.write() {
+        *guard = None;
+    }
     REMOTE_RUNTIME.store(false, Ordering::Relaxed);
     plugin::reset();
     super::jellyfin::reset_runtime();
+    super::bilibili::reset_runtime();
 }
 
 /// 把运行期字符串转为 `Film` 需要的 `'static` 引用（每次扫描数量有限）。

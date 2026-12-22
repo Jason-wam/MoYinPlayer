@@ -10,7 +10,9 @@ use eframe::egui::{
 use moban_player::assets::Assets;
 use moban_player::model::film::{self, Film};
 use moban_player::model::library::{self, LibraryCategory};
-use moban_player::model::playback::{PlaybackAction, PlaybackState, Popover, SideTab};
+use moban_player::model::playback::{
+    BilibiliDialogStage, PlaybackAction, PlaybackState, Popover, SideTab,
+};
 use moban_player::model::plugin::{self, SourceId};
 use moban_player::ui::jellyfin;
 use moban_player::ui::plugins;
@@ -197,12 +199,17 @@ fn playback_source_switch_rebuilds_state_and_keeps_preferences() {
     assert_eq!(emby_dialog.server_name(), "Emby");
     state.apply(PlaybackAction::CloseJellyfinDialog, 7.35);
     assert!(state.jellyfin_dialog.is_none());
+    // P5：Bilibili 扫码登录打开独立登录对话框（不再展开接入说明）
     state.apply(PlaybackAction::OpenPluginSetup(SourceId::Bilibili), 7.4);
-    assert_eq!(state.plugin_hint, Some(SourceId::Bilibili));
-    assert_eq!(
-        state.active_toast(7.4).unwrap().message,
-        "Bilibili 扫码登录将在 P5 接入"
-    );
+    assert_eq!(state.plugin_hint, None);
+    let bilibili_dialog = state
+        .bilibili_dialog
+        .as_ref()
+        .expect("启用 Bilibili 后点击扫码登录应打开登录对话框");
+    assert_eq!(bilibili_dialog.stage, BilibiliDialogStage::Loading);
+    assert!(bilibili_dialog.qr_url.is_none());
+    state.apply(PlaybackAction::CloseBilibiliDialog, 7.45);
+    assert!(state.bilibili_dialog.is_none());
 }
 
 // ── 无头界面交互 ────────────────────────────────────────────────
@@ -386,7 +393,7 @@ fn rail_plugin_sources_and_plugin_panel_interactions() {
     assert!(has_text(&texts, "当前"));
     assert!(has_text(&texts, "已启用 · 演示片库"));
     assert!(has_text(&texts, "已启用 · 未配置连接"));
-    assert!(has_text(&texts, "已启用 · 未登录 · P5 接入"));
+    assert!(has_text(&texts, "已启用 · 未登录"));
     assert!(has_text_containing(&texts, "点击来源卡片切换当前片库"));
 
     // 面板打开时屏蔽底层点击与全局快捷键（点左栏「导入文件夹」位置不应触发，空格不切换播放）
@@ -449,16 +456,24 @@ fn rail_plugin_sources_and_plugin_panel_interactions() {
     // 本地片库不可停用：面板里本地卡片没有开关
     assert!(h.plugin_layout().toggles[0].is_none());
 
-    // Bilibili「扫码登录」入口：展开 P5 说明
+    // Bilibili「扫码登录」入口：打开登录对话框（叠加在插件面板之上）
     let l = h.plugin_layout();
     h.click(l.actions[3].center());
-    assert_eq!(h.state.plugin_hint, Some(SourceId::Bilibili));
-    assert_eq!(h.toast(), Some("Bilibili 扫码登录将在 P5 接入"));
+    assert_eq!(h.state.plugin_hint, None);
+    assert_eq!(h.toast(), Some("Emby：已停用"));
+    let dialog = h
+        .state
+        .bilibili_dialog
+        .clone()
+        .expect("点击扫码登录应打开 Bilibili 登录对话框");
+    assert_eq!(dialog.stage, BilibiliDialogStage::Loading);
     let texts = h.frame();
-    assert!(has_text_containing(
-        &texts,
-        "扫码登录将在 P5 接入：生成二维码"
-    ));
+    assert!(has_text(&texts, "Bilibili 登录"));
+    assert!(has_text_containing(&texts, "BILIBILI LOGIN"));
+    // Esc 先关闭登录对话框，插件面板保持打开
+    h.key(Key::Escape);
+    assert!(h.state.bilibili_dialog.is_none());
+    assert!(h.state.plugins_open);
 
     // 关闭按钮关闭面板
     let l = h.plugin_layout();

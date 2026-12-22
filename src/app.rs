@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Context, Ui};
 
 use crate::assets::Assets;
+use crate::media::bilibili::{BilibiliClient, BilibiliError, BilibiliFetch, QrLogin, QrPoll};
 use crate::media::engine::MediaEngine;
 use crate::media::jellyfin::{
     self as jellyfin_media, FetchRequest, FetchedChildren, JellyfinAuthMode, JellyfinClient,
@@ -19,12 +20,13 @@ use crate::media::jellyfin::{
 use crate::media::scan::{self, ScanOutcome};
 use crate::media::source::{self as media_source, MediaSource};
 use crate::media::srt::{self, SubtitleCue};
+use crate::model::bilibili::{self as bilibili_model, BilibiliPrefs};
 use crate::model::config::{self, AppConfig};
 use crate::model::film;
 use crate::model::jellyfin::{self, JellyfinPrefs};
 use crate::model::playback::{
-    JellyfinFormMessage, Notice, PlaybackAction, PlaybackState, TrackKind, AUDIO_TRACKS,
-    SUBTITLE_TRACKS,
+    BilibiliDialogStage, JellyfinFormMessage, Notice, PlaybackAction, PlaybackState, TrackKind,
+    AUDIO_TRACKS, SUBTITLE_TRACKS,
 };
 use crate::model::plugin::SourceId;
 use crate::theme;
@@ -72,6 +74,27 @@ struct JellyfinChildrenJob {
     parent_id: String,
     join: Option<JoinHandle<()>>,
     rx: Receiver<(u64, String, Result<FetchedChildren, JellyfinError>)>,
+}
+
+struct BilibiliQrJob {
+    generation: u64,
+    join: Option<JoinHandle<()>>,
+    rx: Receiver<(u64, Result<QrLogin, BilibiliError>)>,
+}
+
+struct BilibiliPollJob {
+    generation: u64,
+    join: Option<JoinHandle<()>>,
+    rx: Receiver<(u64, Result<QrPoll, BilibiliError>)>,
+}
+
+type BilibiliFetchOutcome = (u64, Result<(String, BilibiliFetch), BilibiliError>);
+
+struct BilibiliFetchJob {
+    generation: u64,
+    login_flow: bool,
+    join: Option<JoinHandle<()>>,
+    rx: Receiver<BilibiliFetchOutcome>,
 }
 
 struct StartupJellyfinConnect {
@@ -157,6 +180,16 @@ pub struct ShutterApp {
     jellyfin_failed_folders: HashSet<String>,
     startup_jellyfin: Option<StartupJellyfinConnect>,
     activate_after_connect: Option<ServerKind>,
+    bilibili_prefs: BilibiliPrefs,
+    bilibili_qr_job: Option<BilibiliQrJob>,
+    bilibili_qr_generation: u64,
+    bilibili_poll_job: Option<BilibiliPollJob>,
+    bilibili_poll_generation: u64,
+    bilibili_next_poll: Option<Instant>,
+    bilibili_fetch_job: Option<BilibiliFetchJob>,
+    bilibili_fetch_generation: u64,
+    startup_bilibili_cookie: Option<String>,
+    activate_bilibili_after_connect: bool,
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -210,9 +243,28 @@ impl ShutterApp {
                 }
             }
         }
+        let startup_bilibili =
+            bilibili_model::prepare_startup(&config_root, &loaded.config.bilibili);
+        let bilibili_warning = startup_bilibili.warning.clone();
+        if matches!(
+            startup_bilibili.status,
+            bilibili_model::BilibiliStatus::LoggedIn { .. }
+        ) {
+            film::install_source_library(SourceId::Bilibili, startup_bilibili.films.clone());
+            for (film_id, poster) in &startup_bilibili.posters {
+                assets.set_thumbnail(
+                    &cc.egui_ctx,
+                    film_id,
+                    poster.width as u32,
+                    poster.height as u32,
+                    &poster.rgba,
+                );
+            }
+        }
         let startup_warning = startup_libs
             .iter()
-            .find_map(|(_, startup_lib)| startup_lib.warning.clone());
+            .find_map(|(_, startup_lib)| startup_lib.warning.clone())
+            .or(bilibili_warning);
         let state = PlaybackState::from_config(&loaded.config);
 
         // 验收/调试用：`SHUTTER_SCAN_DIR` 自动扫描目录；`SHUTTER_REMOTE_URL` 直接打开网络串流；
@@ -222,8 +274,12 @@ impl ShutterApp {
         let startup_remote = non_empty_env("SHUTTER_REMOTE_URL");
         let startup_jellyfin = startup_server_from_env(ServerKind::Jellyfin, "SHUTTER_JELLYFIN")
             .or_else(|| startup_server_from_env(ServerKind::Emby, "SHUTTER_EMBY"));
+        let startup_bilibili_cookie = non_empty_env("SHUTTER_BILIBILI_COOKIE");
         let recent_scan_dir = loaded.config.recent_scan_dir.clone();
-        let startup_scan = if startup_remote.is_some() || startup_jellyfin.is_some() {
+        let startup_scan = if startup_remote.is_some()
+            || startup_jellyfin.is_some()
+            || startup_bilibili_cookie.is_some()
+        {
             None
         } else if env_scan.is_some() {
             env_scan
@@ -239,6 +295,7 @@ impl ShutterApp {
         let credential_slots = loaded.config.credential_slots.clone();
         let jellyfin_prefs = loaded.config.jellyfin.clone();
         let emby_prefs = loaded.config.emby.clone();
+        let bilibili_prefs = loaded.config.bilibili.clone();
         let config_warning = loaded.warning.or(startup_warning);
         Self {
             assets,
@@ -276,6 +333,16 @@ impl ShutterApp {
             jellyfin_failed_folders: HashSet::new(),
             startup_jellyfin,
             activate_after_connect: None,
+            bilibili_prefs,
+            bilibili_qr_job: None,
+            bilibili_qr_generation: 0,
+            bilibili_poll_job: None,
+            bilibili_poll_generation: 0,
+            bilibili_next_poll: None,
+            bilibili_fetch_job: None,
+            bilibili_fetch_generation: 0,
+            startup_bilibili_cookie,
+            activate_bilibili_after_connect: false,
         }
     }
 
@@ -312,6 +379,10 @@ impl ShutterApp {
                 &ctx,
             );
         }
+        if let Some(cookie) = self.startup_bilibili_cookie.take() {
+            self.activate_bilibili_after_connect = true;
+            self.start_bilibili_fetch(cookie, true, &ctx);
+        }
         if let Some(dir) = self.startup_scan.take() {
             self.start_scan_path(dir, &ctx);
         }
@@ -336,12 +407,26 @@ impl ShutterApp {
         self.poll_jellyfin_children(&ctx);
         self.poll_jellyfin_frames(&ctx);
         self.ensure_jellyfin_folder_loaded(&ctx);
+        self.poll_bilibili(&ctx);
+        self.drive_bilibili(&ctx);
         self.sync_subtitle_text();
 
+        let bilibili_busy = self.bilibili_qr_job.is_some()
+            || self.bilibili_poll_job.is_some()
+            || self.bilibili_fetch_job.is_some()
+            || self.state.bilibili_dialog.as_ref().is_some_and(|dialog| {
+                matches!(
+                    dialog.stage,
+                    BilibiliDialogStage::Loading
+                        | BilibiliDialogStage::Qr
+                        | BilibiliDialogStage::Syncing
+                )
+            });
         if self.scanning
             || self.jellyfin_job.is_some()
             || self.jellyfin_children_job.is_some()
             || self.jellyfin_frame_job.is_some()
+            || bilibili_busy
             || self.engine.as_ref().is_some_and(|_| self.state.playing)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -359,6 +444,7 @@ impl ShutterApp {
         cfg.credential_slots = self.credential_slots.clone();
         cfg.jellyfin = self.jellyfin_prefs.clone();
         cfg.emby = self.emby_prefs.clone();
+        cfg.bilibili = self.bilibili_prefs.clone();
         let ids: std::collections::BTreeSet<&str> = film::library().iter().map(|f| f.id).collect();
         for (id, pos) in &self.saved_config.positions {
             if !ids.contains(id.as_str()) {
@@ -496,7 +582,16 @@ impl ShutterApp {
         }
     }
 
-    fn open_engine_for_current(&mut self) {
+    fn open_engine_for_current(&mut self, ctx: &Context) {
+        if film::active_source() == SourceId::Bilibili {
+            self.stop_engine();
+            self.state.playing = false;
+            self.toast(
+                "Bilibili 直链播放将在 P6 接入；当前可先浏览与同步个人片库",
+                ctx,
+            );
+            return;
+        }
         let source = media_source_for(self.state.film());
         if self
             .engine
@@ -549,6 +644,387 @@ impl ShutterApp {
         } else {
             self.state.subtitle_text = None;
         }
+    }
+
+    fn start_bilibili_qr(&mut self, ctx: &Context) {
+        if self.bilibili_qr_job.is_some() {
+            return;
+        }
+        self.bilibili_qr_generation = self.bilibili_qr_generation.wrapping_add(1);
+        let generation = self.bilibili_qr_generation;
+        let (tx, rx) = mpsc::channel();
+        let ctx_for_thread = ctx.clone();
+        let join = std::thread::Builder::new()
+            .name("shutter-bilibili-qr".to_owned())
+            .spawn(move || {
+                let result = BilibiliClient::new().and_then(|client| client.qr_generate());
+                let _ = tx.send((generation, result));
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        self.bilibili_qr_job = Some(BilibiliQrJob {
+            generation,
+            join,
+            rx,
+        });
+        ctx.request_repaint();
+    }
+
+    fn start_bilibili_poll(&mut self, qr_key: String, ctx: &Context) {
+        if self.bilibili_poll_job.is_some() {
+            return;
+        }
+        self.bilibili_poll_generation = self.bilibili_poll_generation.wrapping_add(1);
+        let generation = self.bilibili_poll_generation;
+        let (tx, rx) = mpsc::channel();
+        let ctx_for_thread = ctx.clone();
+        let join = std::thread::Builder::new()
+            .name("shutter-bilibili-poll".to_owned())
+            .spawn(move || {
+                let result = BilibiliClient::new().and_then(|client| client.qr_poll(&qr_key));
+                let _ = tx.send((generation, result));
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        self.bilibili_poll_job = Some(BilibiliPollJob {
+            generation,
+            join,
+            rx,
+        });
+        ctx.request_repaint();
+    }
+
+    fn start_bilibili_fetch(&mut self, cookie: String, login_flow: bool, ctx: &Context) {
+        if self.bilibili_fetch_job.is_some() {
+            self.toast("正在同步 Bilibili 片库，请稍候…", ctx);
+            return;
+        }
+        self.bilibili_fetch_generation = self.bilibili_fetch_generation.wrapping_add(1);
+        let generation = self.bilibili_fetch_generation;
+        let (tx, rx) = mpsc::channel();
+        let ctx_for_thread = ctx.clone();
+        let join = std::thread::Builder::new()
+            .name("shutter-bilibili-sync".to_owned())
+            .spawn(move || {
+                let cookie_for_closure = cookie.clone();
+                let result = BilibiliClient::new()
+                    .and_then(|client| client.fetch_library(&cookie_for_closure))
+                    .map(|fetch| (cookie_for_closure, fetch));
+                let _ = tx.send((generation, result));
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        self.bilibili_fetch_job = Some(BilibiliFetchJob {
+            generation,
+            login_flow,
+            join,
+            rx,
+        });
+        ctx.request_repaint();
+    }
+
+    fn abandon_bilibili_qr_jobs(&mut self) {
+        self.bilibili_qr_generation = self.bilibili_qr_generation.wrapping_add(1);
+        self.bilibili_qr_job = None;
+        self.bilibili_poll_generation = self.bilibili_poll_generation.wrapping_add(1);
+        self.bilibili_poll_job = None;
+        self.bilibili_next_poll = None;
+    }
+
+    fn abandon_bilibili_jobs(&mut self) {
+        self.abandon_bilibili_qr_jobs();
+        self.bilibili_fetch_generation = self.bilibili_fetch_generation.wrapping_add(1);
+        self.bilibili_fetch_job = None;
+    }
+
+    /// 根据对话框阶段驱动二维码生成与轮询（打开 / 刷新后自动开始，扫码态定时轮询）。
+    fn drive_bilibili(&mut self, ctx: &Context) {
+        let Some(dialog) = self.state.bilibili_dialog.as_ref() else {
+            return;
+        };
+        if dialog.stage == BilibiliDialogStage::Loading
+            && dialog.qr_url.is_none()
+            && self.bilibili_qr_job.is_none()
+        {
+            self.start_bilibili_qr(ctx);
+            return;
+        }
+        let Some(dialog) = self.state.bilibili_dialog.as_ref() else {
+            return;
+        };
+        if dialog.stage == BilibiliDialogStage::Qr
+            && dialog.qr_key.is_some()
+            && self.bilibili_poll_job.is_none()
+        {
+            let now = Instant::now();
+            let due = self.bilibili_next_poll.unwrap_or(now);
+            if now >= due {
+                let key = dialog.qr_key.clone().unwrap_or_default();
+                self.bilibili_next_poll = None;
+                self.start_bilibili_poll(key, ctx);
+            } else if let Some(wait) = due.checked_duration_since(now) {
+                ctx.request_repaint_after(wait);
+            }
+        }
+    }
+
+    fn poll_bilibili(&mut self, ctx: &Context) {
+        // 1) 二维码生成结果
+        let qr_received = match self.bilibili_qr_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(message) => Some(message),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some((
+                    job.generation,
+                    Err(BilibiliError::Network(
+                        "二维码生成任务意外中断，请重试".to_owned(),
+                    )),
+                )),
+            },
+            None => None,
+        };
+        if let Some((generation, result)) = qr_received {
+            if let Some(job) = self.bilibili_qr_job.take() {
+                if let Some(join) = job.join {
+                    let _ = join.join();
+                }
+            }
+            if generation == self.bilibili_qr_generation {
+                if let Some(dialog) = self.state.bilibili_dialog.as_mut() {
+                    if dialog.stage == BilibiliDialogStage::Loading {
+                        match result {
+                            Ok(qr) => {
+                                dialog.stage = BilibiliDialogStage::Qr;
+                                dialog.qr_url = Some(qr.url);
+                                dialog.qr_key = Some(qr.qrcode_key);
+                                dialog.scanned = false;
+                                dialog.message = None;
+                                self.bilibili_next_poll = Some(Instant::now());
+                            }
+                            Err(err) => {
+                                dialog.stage = BilibiliDialogStage::Failed;
+                                dialog.message =
+                                    Some(JellyfinFormMessage::error(err.user_message()));
+                            }
+                        }
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        // 2) 扫码轮询结果
+        let poll_received = match self.bilibili_poll_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(message) => Some(message),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some((
+                    job.generation,
+                    Err(BilibiliError::Network(
+                        "扫码状态查询意外中断，正在重试".to_owned(),
+                    )),
+                )),
+            },
+            None => None,
+        };
+        if let Some((generation, result)) = poll_received {
+            if let Some(job) = self.bilibili_poll_job.take() {
+                if let Some(join) = job.join {
+                    let _ = join.join();
+                }
+            }
+            if generation == self.bilibili_poll_generation {
+                let still_qr = self
+                    .state
+                    .bilibili_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.stage == BilibiliDialogStage::Qr);
+                if still_qr {
+                    match result {
+                        Ok(QrPoll::Pending) => {
+                            self.bilibili_next_poll =
+                                Some(Instant::now() + Duration::from_millis(1500));
+                        }
+                        Ok(QrPoll::Scanned) => {
+                            if let Some(dialog) = self.state.bilibili_dialog.as_mut() {
+                                dialog.scanned = true;
+                                dialog.message = None;
+                            }
+                            self.bilibili_next_poll =
+                                Some(Instant::now() + Duration::from_millis(1200));
+                        }
+                        Ok(QrPoll::Expired) => {
+                            if let Some(dialog) = self.state.bilibili_dialog.as_mut() {
+                                dialog.stage = BilibiliDialogStage::Expired;
+                                dialog.qr_url = None;
+                                dialog.qr_key = None;
+                                dialog.scanned = false;
+                                dialog.message = Some(JellyfinFormMessage::info(
+                                    "二维码已过期，请点击「刷新二维码」重新获取",
+                                ));
+                            }
+                            self.bilibili_next_poll = None;
+                        }
+                        Ok(QrPoll::Confirmed { cookie }) => {
+                            if let Some(dialog) = self.state.bilibili_dialog.as_mut() {
+                                dialog.stage = BilibiliDialogStage::Syncing;
+                                dialog.qr_url = None;
+                                dialog.qr_key = None;
+                                dialog.scanned = false;
+                                dialog.message = Some(JellyfinFormMessage::info(
+                                    "已确认登录，正在同步个人片库…",
+                                ));
+                            }
+                            self.bilibili_next_poll = None;
+                            self.start_bilibili_fetch(cookie, true, ctx);
+                        }
+                        Err(err) => {
+                            if let Some(dialog) = self.state.bilibili_dialog.as_mut() {
+                                dialog.message =
+                                    Some(JellyfinFormMessage::error(err.user_message()));
+                            }
+                            self.bilibili_next_poll = Some(Instant::now() + Duration::from_secs(3));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // 3) 登录 / 同步结果
+        let fetch_received = match self.bilibili_fetch_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(message) => Some(message),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some((
+                    job.generation,
+                    Err(BilibiliError::Network(
+                        "后台同步任务意外中断，请重试".to_owned(),
+                    )),
+                )),
+            },
+            None => None,
+        };
+        if let Some((generation, result)) = fetch_received {
+            let login_flow = self
+                .bilibili_fetch_job
+                .as_ref()
+                .map(|job| job.login_flow)
+                .unwrap_or(false);
+            if let Some(job) = self.bilibili_fetch_job.take() {
+                if let Some(join) = job.join {
+                    let _ = join.join();
+                }
+            }
+            if generation == self.bilibili_fetch_generation {
+                self.apply_bilibili_fetch_result(login_flow, result, ctx);
+            }
+        }
+    }
+
+    fn apply_bilibili_fetch_result(
+        &mut self,
+        login_flow: bool,
+        result: Result<(String, BilibiliFetch), BilibiliError>,
+        ctx: &Context,
+    ) {
+        match result {
+            Ok((cookie, fetch)) => {
+                let config_root = self.config_root();
+                let folder_count = fetch.folder_count;
+                let uname = fetch.nav.uname.clone();
+                let installed = bilibili_model::commit_fetch(&config_root, &cookie, &fetch);
+                let count = installed.films.len();
+                self.bilibili_prefs = installed.prefs.clone();
+                self.credential_slots.insert(
+                    bilibili_model::CREDENTIAL_SLOT_KEY.to_owned(),
+                    bilibili_model::CREDENTIAL_REF.to_owned(),
+                );
+                film::install_source_library(SourceId::Bilibili, installed.films);
+                for (film_id, poster) in &installed.posters {
+                    self.assets.set_thumbnail(
+                        ctx,
+                        film_id,
+                        poster.width as u32,
+                        poster.height as u32,
+                        &poster.rgba,
+                    );
+                }
+                let switch_to = self.activate_bilibili_after_connect
+                    && film::active_source() != SourceId::Bilibili;
+                self.activate_bilibili_after_connect = false;
+                if switch_to {
+                    crate::model::plugin::set_active(SourceId::Bilibili);
+                }
+                if switch_to || film::active_source() == SourceId::Bilibili {
+                    let previous = self.state.capture_config();
+                    self.reload_library_state(&previous);
+                }
+                if let Some(dialog) = self.state.bilibili_dialog.as_mut() {
+                    dialog.stage = BilibiliDialogStage::LoggedIn;
+                    dialog.qr_url = None;
+                    dialog.qr_key = None;
+                    dialog.scanned = false;
+                    dialog.message = Some(JellyfinFormMessage::success(format!(
+                        "已登录 · {uname} · 已同步 {count} 部视频"
+                    )));
+                }
+                if let Some(warning) = installed.storage_warning {
+                    self.toast(format!("Bilibili 已登录，但{warning}"), ctx);
+                } else {
+                    self.toast(
+                        format!(
+                            "Bilibili 已登录：已同步 {count} 部视频（{folder_count} 个收藏夹）"
+                        ),
+                        ctx,
+                    );
+                }
+            }
+            Err(err) => {
+                let message = err.user_message();
+                if err.is_auth() {
+                    let _ = bilibili_model::remove_cookie_from(&self.config_root());
+                    bilibili_model::mark_needs_auth();
+                    self.credential_slots
+                        .remove(bilibili_model::CREDENTIAL_SLOT_KEY);
+                    if let Some(dialog) = self.state.bilibili_dialog.as_mut() {
+                        dialog.reset_to_loading(Some(JellyfinFormMessage::error(message.clone())));
+                    }
+                    self.toast(format!("Bilibili 登录已失效：{message}"), ctx);
+                } else {
+                    if let Some(dialog) = self.state.bilibili_dialog.as_mut() {
+                        dialog.stage = if login_flow {
+                            BilibiliDialogStage::Failed
+                        } else {
+                            BilibiliDialogStage::LoggedIn
+                        };
+                        dialog.message = Some(JellyfinFormMessage::error(message.clone()));
+                    }
+                    self.toast(format!("Bilibili 同步失败：{message}"), ctx);
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn clear_bilibili_login(&mut self, ctx: &Context) {
+        self.abandon_bilibili_jobs();
+        self.activate_bilibili_after_connect = false;
+        let config_root = self.config_root();
+        if let Err(err) = bilibili_model::clear_saved(&config_root) {
+            self.toast(format!("清除 Bilibili 登录失败：{err}"), ctx);
+            return;
+        }
+        let previous = self.state.capture_config();
+        self.bilibili_prefs = BilibiliPrefs::default();
+        self.credential_slots
+            .remove(bilibili_model::CREDENTIAL_SLOT_KEY);
+        film::uninstall_source_library(SourceId::Bilibili);
+        if film::active_source() == SourceId::Bilibili {
+            self.reload_library_state(&previous);
+        }
+        self.toast("已退出 Bilibili 登录并清除本地缓存", ctx);
+        ctx.request_repaint();
     }
 
     fn start_jellyfin_connect(&mut self, kind: ServerKind, request: FetchRequest, ctx: &Context) {
@@ -841,7 +1317,7 @@ impl ShutterApp {
             self.state.plugins_open = false;
             self.state.jellyfin_dialog = None;
             self.state.select_film(0, true);
-            self.open_engine_for_current();
+            self.open_engine_for_current(ctx);
         }
     }
 
@@ -1019,11 +1495,13 @@ impl ShutterApp {
         let plugins_open = self.state.plugins_open;
         let plugin_hint = self.state.plugin_hint;
         let dialog = self.state.jellyfin_dialog.clone();
+        let bilibili_dialog = self.state.bilibili_dialog.clone();
         let mut next = PlaybackState::default();
         next.apply_saved(previous);
         next.plugins_open = plugins_open;
         next.plugin_hint = plugin_hint;
         next.jellyfin_dialog = dialog;
+        next.bilibili_dialog = bilibili_dialog;
         self.state = next;
         self.subtitle_film = None;
         self.subtitle_cues.clear();
@@ -1245,7 +1723,7 @@ impl ShutterApp {
         if self.pending_autoplay {
             self.pending_autoplay = false;
             self.state.select_film(0, true);
-            self.open_engine_for_current();
+            self.open_engine_for_current(ctx);
         }
         self.toast(msg, ctx);
     }
@@ -1320,7 +1798,7 @@ impl ShutterApp {
                         self.stop_engine();
                     }
                     if self.state.playing {
-                        self.open_engine_for_current();
+                        self.open_engine_for_current(ctx);
                     }
                 }
             }
@@ -1391,6 +1869,19 @@ impl ShutterApp {
                     .unwrap_or(ServerKind::Jellyfin);
                 self.clear_jellyfin_connection(kind, ctx);
             }
+            PlaybackAction::RefreshBilibiliQr => {
+                self.abandon_bilibili_qr_jobs();
+            }
+            PlaybackAction::SyncBilibiliLibrary => match bilibili_model::reusable_cookie() {
+                Some(cookie) => self.start_bilibili_fetch(cookie, false, ctx),
+                None => {
+                    self.toast("Bilibili 登录已过期，请刷新二维码重新扫码登录", ctx);
+                }
+            },
+            PlaybackAction::ClearBilibiliLogin => self.clear_bilibili_login(ctx),
+            PlaybackAction::CloseBilibiliDialog => {
+                self.abandon_bilibili_jobs();
+            }
             PlaybackAction::PlayLibraryFilm(index) => {
                 if self.real_mode() && *index == self.state.current {
                     return;
@@ -1399,7 +1890,7 @@ impl ShutterApp {
                     self.sync_film_meta();
                     self.stop_engine();
                     if self.state.playing {
-                        self.open_engine_for_current();
+                        self.open_engine_for_current(ctx);
                     }
                 }
             }
@@ -1407,7 +1898,7 @@ impl ShutterApp {
                 if self.real_mode() {
                     if self.state.playing {
                         if self.engine.is_none() {
-                            self.open_engine_for_current();
+                            self.open_engine_for_current(ctx);
                         } else if let Some(engine) = &self.engine {
                             engine.set_playing(true);
                         }
@@ -1454,6 +1945,7 @@ impl ShutterApp {
         self.stop_engine();
         self.cancel_scan_job();
         self.abandon_jellyfin_job();
+        self.abandon_bilibili_jobs();
         self.save_config_now();
     }
 }
@@ -1463,6 +1955,7 @@ impl Drop for ShutterApp {
         self.stop_engine();
         self.cancel_scan_job();
         self.abandon_jellyfin_job();
+        self.abandon_bilibili_jobs();
         self.save_config_now();
     }
 }

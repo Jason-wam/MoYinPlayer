@@ -1,5 +1,6 @@
 //! 媒体层（M2）：内嵌 FFmpeg 探测与解码、cpal 音频输出、真实文件夹扫描、外挂字幕。
 
+pub mod bilibili;
 pub mod engine;
 pub mod jellyfin;
 pub mod probe;

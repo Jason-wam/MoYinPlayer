@@ -118,7 +118,7 @@ impl SourceId {
             Self::Jellyfin => "填写服务器地址与账号（或 API Key），测试连接后同步电影库并直连播放；凭据仅保存在本机用户目录。",
             Self::Emby => "填写服务器地址与账号（或 API Key），测试连接后同步电影库并直连播放；凭据仅保存在本机用户目录。",
             Self::Bilibili => {
-                "扫码登录将在 P5 接入：生成二维码并轮询登录状态，同步收藏与稍后再看。"
+                "点击「扫码登录」打开登录对话框，用哔哩哔哩客户端扫码；登录后同步稍后再看与收藏夹，Cookie 仅保存在本机用户目录。"
             }
         }
     }
@@ -255,7 +255,11 @@ pub fn status_short(source: SourceId) -> &'static str {
                 super::jellyfin::JellyfinStatus::Unconfigured => "待配置",
             }
         }
-        SourceId::Bilibili => "未登录",
+        SourceId::Bilibili => match super::bilibili::status() {
+            super::bilibili::BilibiliStatus::LoggedIn { .. } => "已登录",
+            super::bilibili::BilibiliStatus::Expired { .. } => "需登录",
+            super::bilibili::BilibiliStatus::Unconfigured => "未登录",
+        },
     }
 }
 
@@ -277,7 +281,17 @@ pub fn status_detail(source: SourceId) -> String {
         SourceId::Emby => describe_server_status(super::jellyfin::status_for(
             crate::media::jellyfin::ServerKind::Emby,
         )),
-        SourceId::Bilibili => format!("已启用 · 未登录 · {} 接入", source.stage()),
+        SourceId::Bilibili => match super::bilibili::status() {
+            super::bilibili::BilibiliStatus::LoggedIn { uname, count, .. } => {
+                if count > 0 {
+                    format!("已登录 · {uname} · {count} 部视频")
+                } else {
+                    format!("已登录 · {uname} · 尚未同步片库")
+                }
+            }
+            super::bilibili::BilibiliStatus::Expired { .. } => "已启用 · 登录已过期".to_owned(),
+            super::bilibili::BilibiliStatus::Unconfigured => "已启用 · 未登录".to_owned(),
+        },
     }
 }
 

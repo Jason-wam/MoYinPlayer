@@ -286,6 +286,78 @@ impl JellyfinDialog {
     }
 }
 
+/// Bilibili 登录对话框阶段（P5）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BilibiliDialogStage {
+    /// 正在生成登录二维码。
+    Loading,
+    /// 已展示二维码，等待扫码 / 手机确认。
+    Qr,
+    /// 二维码已过期，需要刷新。
+    Expired,
+    /// 已确认登录，正在同步个人片库。
+    Syncing,
+    /// 已登录（展示账号与已同步数量，可重新同步或退出登录）。
+    LoggedIn,
+    /// 二维码获取 / 登录同步失败，需要点击刷新重试。
+    Failed,
+}
+
+/// Bilibili 扫码登录模态（叠加在插件面板之上）。Cookie 只由应用层写入独立凭据文件。
+#[derive(Clone, Debug, PartialEq)]
+pub struct BilibiliDialog {
+    pub stage: BilibiliDialogStage,
+    pub qr_url: Option<String>,
+    pub qr_key: Option<String>,
+    /// 手机已扫码、等待确认。
+    pub scanned: bool,
+    pub message: Option<JellyfinFormMessage>,
+}
+
+impl BilibiliDialog {
+    /// 根据当前登录状态打开对话框：未登录 / 过期时进入二维码加载阶段。
+    pub fn from_runtime() -> Self {
+        match crate::model::bilibili::status() {
+            crate::model::bilibili::BilibiliStatus::LoggedIn { uname, count, .. } => Self {
+                stage: BilibiliDialogStage::LoggedIn,
+                qr_url: None,
+                qr_key: None,
+                scanned: false,
+                message: Some(if count > 0 {
+                    JellyfinFormMessage::success(format!(
+                        "已登录 · {uname} · 已同步 {count} 部视频"
+                    ))
+                } else {
+                    JellyfinFormMessage::info(format!("已登录 · {uname} · 尚未同步片库"))
+                }),
+            },
+            crate::model::bilibili::BilibiliStatus::Expired { .. } => Self {
+                stage: BilibiliDialogStage::Loading,
+                qr_url: None,
+                qr_key: None,
+                scanned: false,
+                message: Some(JellyfinFormMessage::error("登录已过期，请重新扫码登录")),
+            },
+            crate::model::bilibili::BilibiliStatus::Unconfigured => Self {
+                stage: BilibiliDialogStage::Loading,
+                qr_url: None,
+                qr_key: None,
+                scanned: false,
+                message: None,
+            },
+        }
+    }
+
+    /// 回到「正在生成二维码」状态（刷新 / 重新登录）。
+    pub fn reset_to_loading(&mut self, message: Option<JellyfinFormMessage>) {
+        self.stage = BilibiliDialogStage::Loading;
+        self.qr_url = None;
+        self.qr_key = None;
+        self.scanned = false;
+        self.message = message;
+    }
+}
+
 /// 一次用户动作。UI 绘制时采集，帧末统一应用，避免绘制中途改状态导致同一帧前后不一致。
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaybackAction {
@@ -363,6 +435,14 @@ pub enum PlaybackAction {
     SubmitJellyfinConfig,
     /// 清除已保存的 Jellyfin 连接（凭据、缓存与片库）。
     ClearJellyfinConnection,
+    /// 关闭 Bilibili 登录对话框。
+    CloseBilibiliDialog,
+    /// 重新生成 Bilibili 登录二维码。
+    RefreshBilibiliQr,
+    /// 用已保存的登录凭据重新同步 Bilibili 个人片库。
+    SyncBilibiliLibrary,
+    /// 退出 Bilibili 登录并清除本地凭据、缓存与片库。
+    ClearBilibiliLogin,
 }
 
 #[derive(Clone, Debug)]
@@ -403,6 +483,8 @@ pub struct PlaybackState {
     pub plugin_hint: Option<SourceId>,
     /// Jellyfin 连接配置对话框（模态，叠加在插件面板之上）。
     pub jellyfin_dialog: Option<JellyfinDialog>,
+    /// Bilibili 扫码登录对话框（模态，叠加在插件面板之上，P5）。
+    pub bilibili_dialog: Option<BilibiliDialog>,
     pub toast: Option<Toast>,
 }
 
@@ -443,6 +525,7 @@ impl Default for PlaybackState {
             plugins_open: false,
             plugin_hint: None,
             jellyfin_dialog: None,
+            bilibili_dialog: None,
             toast: None,
         }
     }
@@ -537,6 +620,7 @@ impl PlaybackState {
             credential_slots: std::collections::BTreeMap::new(),
             jellyfin: jellyfin::prefs(),
             emby: jellyfin::prefs_for(ServerKind::Emby),
+            bilibili: crate::model::bilibili::prefs(),
         }
     }
 
@@ -1074,11 +1158,13 @@ impl PlaybackState {
                 self.plugins_open = true;
                 self.plugin_hint = None;
                 self.jellyfin_dialog = None;
+                self.bilibili_dialog = None;
             }
             PlaybackAction::ClosePluginPanel => {
                 self.plugins_open = false;
                 self.plugin_hint = None;
                 self.jellyfin_dialog = None;
+                self.bilibili_dialog = None;
             }
             PlaybackAction::SwitchSource(source) => {
                 if !plugin::is_enabled(source) {
@@ -1113,6 +1199,9 @@ impl PlaybackState {
                         {
                             self.jellyfin_dialog = None;
                         }
+                        if source == SourceId::Bilibili {
+                            self.bilibili_dialog = None;
+                        }
                         self.show_toast(format!("已停用 {}，已切回本地片库", source.name()), now);
                     } else {
                         if self.plugin_hint == Some(source) {
@@ -1124,6 +1213,9 @@ impl PlaybackState {
                             .is_some_and(|dialog| dialog.source == source)
                         {
                             self.jellyfin_dialog = None;
+                        }
+                        if source == SourceId::Bilibili {
+                            self.bilibili_dialog = None;
                         }
                         self.show_toast(format!("{}：已停用", source.name()), now);
                     }
@@ -1138,14 +1230,15 @@ impl PlaybackState {
                     self.show_toast(format!("请先启用 {} 插件", source.name()), now);
                 } else if source == SourceId::Jellyfin || source == SourceId::Emby {
                     self.plugin_hint = None;
+                    self.bilibili_dialog = None;
                     self.jellyfin_dialog = Some(JellyfinDialog::for_source(source));
+                } else if source == SourceId::Bilibili {
+                    self.plugin_hint = None;
+                    self.jellyfin_dialog = None;
+                    self.bilibili_dialog = Some(BilibiliDialog::from_runtime());
                 } else {
                     self.plugin_hint = Some(source);
-                    let msg = match source {
-                        SourceId::Bilibili => "Bilibili 扫码登录将在 P5 接入",
-                        _ => "该来源已内置",
-                    };
-                    self.show_toast(msg, now);
+                    self.show_toast("该来源已内置", now);
                 }
             }
             PlaybackAction::CloseJellyfinDialog => {
@@ -1235,6 +1328,50 @@ impl PlaybackState {
                     dialog.secret.clear();
                     dialog.busy = false;
                     dialog.message = Some(JellyfinFormMessage::info("已清除保存的连接"));
+                }
+                self.plugin_hint = None;
+            }
+            PlaybackAction::CloseBilibiliDialog => {
+                self.bilibili_dialog = None;
+            }
+            PlaybackAction::RefreshBilibiliQr => {
+                if let Some(dialog) = self.bilibili_dialog.as_mut() {
+                    if dialog.stage != BilibiliDialogStage::LoggedIn
+                        && dialog.stage != BilibiliDialogStage::Syncing
+                    {
+                        dialog.reset_to_loading(Some(JellyfinFormMessage::info(
+                            "正在生成登录二维码…",
+                        )));
+                    }
+                }
+            }
+            PlaybackAction::SyncBilibiliLibrary => {
+                let can_sync = crate::model::bilibili::status().is_logged_in()
+                    && crate::model::bilibili::reusable_cookie().is_some();
+                let Some(dialog) = self.bilibili_dialog.as_mut() else {
+                    return;
+                };
+                if !can_sync {
+                    dialog.message = Some(JellyfinFormMessage::error(
+                        "登录已过期，请刷新二维码重新扫码登录",
+                    ));
+                    return;
+                }
+                if dialog.stage == BilibiliDialogStage::Syncing {
+                    self.show_toast("正在同步 Bilibili 片库，请稍候…", now);
+                    return;
+                }
+                dialog.stage = BilibiliDialogStage::Syncing;
+                dialog.qr_url = None;
+                dialog.qr_key = None;
+                dialog.scanned = false;
+                dialog.message = Some(JellyfinFormMessage::info("正在同步个人片库…"));
+            }
+            PlaybackAction::ClearBilibiliLogin => {
+                if let Some(dialog) = self.bilibili_dialog.as_mut() {
+                    dialog.reset_to_loading(Some(JellyfinFormMessage::info(
+                        "已退出登录，正在生成新的登录二维码…",
+                    )));
                 }
                 self.plugin_hint = None;
             }
