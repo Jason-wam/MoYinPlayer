@@ -1074,6 +1074,32 @@ impl Harness {
         self.frame();
     }
 
+    fn text_center_first(&mut self, needle: &str) -> Pos2 {
+        self.frame();
+        self.last
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == needle => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("未在界面找到文本：{needle}"))
+    }
+
+    fn text_center_containing_first(&mut self, needle: &str) -> Pos2 {
+        self.frame();
+        self.last
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text().contains(needle) => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("未在界面找到包含文本：{needle}"))
+    }
+
     fn text_center_last(&mut self, needle: &str) -> Pos2 {
         self.frame();
         self.last
@@ -1086,20 +1112,6 @@ impl Harness {
             })
             .next_back()
             .unwrap_or_else(|| panic!("未在界面找到文本：{needle}"))
-    }
-
-    fn text_center_containing_last(&mut self, needle: &str) -> Pos2 {
-        self.frame();
-        self.last
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                Shape::Text(text) if text.galley.text().contains(needle) => {
-                    Some(text.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-            .next_back()
-            .unwrap_or_else(|| panic!("未在界面找到包含文本：{needle}"))
     }
 
     fn key(&mut self, key: Key) {
@@ -1798,14 +1810,14 @@ fn jellyfin_library_overlay_browses_categories_folders_and_episodes() {
     assert!(has_text(&texts, "测试剧集"));
     assert_eq!(h.state.library.jellyfin_path, vec!["view-tv".to_owned()]);
 
-    let pos = h.text_center_last("测试剧集");
+    let pos = h.text_center_first("测试剧集");
     h.click(pos);
     let texts = h.frame();
     assert!(has_text(&texts, "第 1 季"), "{texts:?}");
     assert!(has_text(&texts, "1 项 · 2 部影片"));
     assert!(has_text(&texts, "季"));
 
-    let pos = h.text_center_last("第 1 季");
+    let pos = h.text_center_first("第 1 季");
     h.click(pos);
     let texts = h.frame();
     assert!(has_text_containing(&texts, "第 1 集 · 试播集"), "{texts:?}");
@@ -1819,13 +1831,16 @@ fn jellyfin_library_overlay_browses_categories_folders_and_episodes() {
     assert!(has_text(&h.frame(), "测试剧集"));
 
     // 重新进入并点播具体剧集
-    let pos = h.text_center_last("测试剧集");
+    let pos = h.text_center_first("测试剧集");
     h.click(pos);
-    let pos = h.text_center_last("第 1 季");
+    let pos = h.text_center_first("第 1 季");
     h.click(pos);
-    let pos = h.text_center_containing_last("第 1 集 · 试播集");
+    let pos = h.text_center_containing_first("第 1 集 · 试播集");
     h.click(pos);
-    assert!(!h.state.library.open, "点播剧集后应关闭片库 Overlay");
+    assert!(h.state.library.open, "单击剧集只选中预览");
+    let pos = h.text_center_last("播放");
+    h.click(pos);
+    assert!(!h.state.library.open, "点播放后应关闭片库 Overlay");
     assert_eq!(h.state.film().id, "jellyfin-ep-1");
     assert_eq!(h.state.film().cn, "第 1 集 · 试播集");
     assert_eq!(film::library().len(), 210);
@@ -1848,6 +1863,17 @@ fn jellyfin_library_overlay_browses_categories_folders_and_episodes() {
     h.click(pos);
     assert!(h.state.library.jellyfin_path.is_empty());
     assert!(has_text(&h.frame(), "电视剧"));
+
+    // 宽屏侧栏直接切到媒体库分类，再用 Backspace 返回根
+    // 侧栏条目 y=136 起每行 37px：我的媒体(153) / 单口相声(190) / 电视剧(227) / 电影(264) / 合集(301)
+    h.frame();
+    h.click(Pos2::new(150.0, 227.0));
+    assert_eq!(h.state.library.jellyfin_path, vec!["view-tv".to_owned()]);
+    h.key(Key::Backspace);
+    assert!(h.state.library.jellyfin_path.is_empty());
+    let texts = h.frame();
+    assert!(has_text(&texts, "单口相声"));
+    assert!(has_text(&texts, "我的媒体"));
 }
 
 #[test]

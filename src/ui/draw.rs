@@ -492,6 +492,55 @@ pub fn image(ui: &mut Ui, texture: TextureId, rect: Rect, radius: u8) {
     ui.put(rect, widget);
 }
 
+/// 以 cover 方式把图片裁切铺满目标矩形（保持源宽高比，不拉伸变形）。
+pub fn image_cover(ui: &mut Ui, texture: TextureId, texture_size: Vec2, rect: Rect, radius: u8) {
+    let target = rect.size();
+    if target.x <= 0.0 || target.y <= 0.0 || texture_size.x <= 0.0 || texture_size.y <= 0.0 {
+        return;
+    }
+    let target_aspect = target.x / target.y;
+    let tex_aspect = texture_size.x / texture_size.y;
+    let uv = if (tex_aspect - target_aspect).abs() < 0.001 {
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+    } else if tex_aspect > target_aspect {
+        let w = (target_aspect / tex_aspect).clamp(0.0, 1.0);
+        let left = (1.0 - w) * 0.5;
+        Rect::from_min_max(Pos2::new(left, 0.0), Pos2::new(left + w, 1.0))
+    } else {
+        let h = (tex_aspect / target_aspect).clamp(0.0, 1.0);
+        let top = (1.0 - h) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, top), Pos2::new(1.0, top + h))
+    };
+    let widget = egui::Image::from_texture(egui::load::SizedTexture::new(texture, target))
+        .fit_to_exact_size(target)
+        .uv(uv)
+        .maintain_aspect_ratio(false)
+        .corner_radius(CornerRadius::same(radius));
+    ui.put(rect, widget);
+}
+
+/// 以 contain 方式把图片完整放进容器并居中（保持源宽高比，不裁切内容），返回实际画面矩形。
+pub fn image_contain(
+    ui: &mut Ui,
+    texture: TextureId,
+    texture_size: Vec2,
+    container: Rect,
+    radius: u8,
+) -> Rect {
+    if container.width() <= 0.0
+        || container.height() <= 0.0
+        || texture_size.x <= 0.0
+        || texture_size.y <= 0.0
+    {
+        return container;
+    }
+    let scale = (container.width() / texture_size.x).min(container.height() / texture_size.y);
+    let size = texture_size * scale;
+    let target = Rect::from_center_size(container.center(), size);
+    image(ui, texture, target, radius);
+    target
+}
+
 /// 居中绘制图标（边长 size）。
 pub fn icon_centered(
     painter: &Painter,
@@ -533,6 +582,32 @@ pub fn pill_bg(painter: &Painter, rect: Rect, radius: u8, fill: Color32, border:
 /// 圆点分隔符。
 pub fn sep_dot(painter: &Painter, center: Pos2, color: Color32) {
     painter.circle_filled(center, 1.5, color);
+}
+
+/// 环形加载指示：底环 + 顺时针旋转的渐变弧线。`turn` 为 0..1 的旋转相位。
+pub fn spinner(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    thickness: f32,
+    turn: f32,
+    track: Color32,
+    active: Color32,
+) {
+    painter.circle_stroke(center, radius, Stroke::new(thickness, track));
+    let start = turn.rem_euclid(1.0) * std::f32::consts::TAU;
+    let sweep = std::f32::consts::TAU * 0.72;
+    let segments = 48;
+    let mut prev = center + Vec2::new(start.cos(), start.sin()) * radius;
+    for i in 1..=segments {
+        let t = i as f32 / segments as f32;
+        let angle = start + sweep * t;
+        let next = center + Vec2::new(angle.cos(), angle.sin()) * radius;
+        let alpha = (40.0 + 215.0 * t.powf(1.5)).round() as u8;
+        let color = theme::with_alpha(active, alpha);
+        painter.line_segment([prev, next], Stroke::new(thickness, color));
+        prev = next;
+    }
 }
 
 /// 水平进度条（圆角细条）。

@@ -62,21 +62,61 @@ pub struct ScanOutcome {
     pub notes: Vec<String>,
 }
 
-/// 递归扫描文件夹。取消条件通过 `cancelled` 回调注入（后台线程用代次令牌判断）。
+/// 一个扫描根目录；`label` 用于 SMB 共享等需要标记来源的聚合扫描。
+#[derive(Clone, Debug)]
+pub struct ScanRoot {
+    pub path: PathBuf,
+    pub label: Option<String>,
+}
+
+impl ScanRoot {
+    pub fn local(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            label: None,
+        }
+    }
+}
+
+/// 递归扫描单个本地文件夹。取消条件通过 `cancelled` 回调注入（后台线程用代次令牌判断）。
 pub fn scan_folder(root: &Path, cancelled: &dyn Fn() -> bool) -> ScanOutcome {
-    let mut paths = Vec::new();
+    scan_folders(&[ScanRoot::local(root)], None, cancelled)
+}
+
+/// 聚合扫描多个根目录（本地文件夹或已挂载的 SMB 共享）：
+/// 按根目录顺序合并影片与元数据，每个 SMB 影片的 `genre` 标记所属共享，供侧栏筛选。
+pub fn scan_folders(
+    roots: &[ScanRoot],
+    root_info_name: Option<&str>,
+    cancelled: &dyn Fn() -> bool,
+) -> ScanOutcome {
+    let mut entries: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut outcome = ScanOutcome::default();
     let mut total_bytes = 0u64;
-    if !root.exists() {
-        outcome
-            .notes
-            .push(format!("文件夹不存在：{}", root.display()));
-        return outcome;
+    for root in roots {
+        if cancelled() {
+            break;
+        }
+        if !root.path.exists() {
+            let prefix = root
+                .label
+                .as_deref()
+                .map(|label| format!("{label}："))
+                .unwrap_or_default();
+            outcome
+                .notes
+                .push(format!("{prefix}文件夹不存在：{}", root.path.display()));
+            continue;
+        }
+        let mut paths = Vec::new();
+        collect(&root.path, 0, &mut paths, &mut outcome, cancelled);
+        paths.sort();
+        for path in paths {
+            entries.push((path, root.label.clone()));
+        }
     }
-    collect(root, 0, &mut paths, &mut outcome, cancelled);
-    paths.sort();
     let mut meta = HashMap::new();
-    for (i, path) in paths.iter().enumerate() {
+    for (i, (path, label)) in entries.iter().enumerate() {
         if cancelled() {
             break;
         }
@@ -106,7 +146,7 @@ pub fn scan_folder(root: &Path, cancelled: &dyn Fn() -> bool) -> ScanOutcome {
                         subtitle_path: info.subtitle_file.clone(),
                     },
                 );
-                let (film, thumb) = build_film(path, info, outcome.films.len());
+                let (film, thumb) = build_film(path, info, outcome.films.len(), label.as_deref());
                 outcome.films.push(ScannedFilm { film, thumb });
             }
             Err(err) => {
@@ -117,16 +157,25 @@ pub fn scan_folder(root: &Path, cancelled: &dyn Fn() -> bool) -> ScanOutcome {
             }
         }
     }
-    if !outcome.films.is_empty() {
+    if !outcome.films.is_empty() && !cancelled() {
         if let Ok(mut guard) = FILM_META.write() {
             *guard = Some(meta);
         }
-        let folder_name = root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| root.to_string_lossy().into_owned());
-        if let Ok(mut guard) = ROOT_INFO.write() {
-            *guard = Some((folder_name, probe::size_label(total_bytes)));
+        let root_info = match root_info_name {
+            Some(name) => Some((name.to_owned(), format!("{} 个共享", roots.len()))),
+            None => roots.first().map(|root| {
+                let folder_name = root
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| root.path.to_string_lossy().into_owned());
+                (folder_name, probe::size_label(total_bytes))
+            }),
+        };
+        if let Some(info) = root_info {
+            if let Ok(mut guard) = ROOT_INFO.write() {
+                *guard = Some(info);
+            }
         }
     }
     outcome
@@ -302,7 +351,12 @@ fn collect(
     }
 }
 
-fn build_film(path: &Path, info: ProbeInfo, _ordinal: usize) -> (Film, Option<ThumbData>) {
+fn build_film(
+    path: &Path,
+    info: ProbeInfo,
+    _ordinal: usize,
+    share_label: Option<&str>,
+) -> (Film, Option<ThumbData>) {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -347,6 +401,16 @@ fn build_film(path: &Path, info: ProbeInfo, _ordinal: usize) -> (Film, Option<Th
         }]
         .into_boxed_slice(),
     );
+    let (genre, sub) = match share_label {
+        Some(label) => (
+            crate::model::smb::genre_tag(label),
+            format!("SMB 共享 · {label} · 由内嵌 FFmpeg 直接解码"),
+        ),
+        None => (
+            "本地视频".to_owned(),
+            "本地文件 · 由内嵌 FFmpeg 直接解码".to_owned(),
+        ),
+    };
     let film = Film {
         id: leak_str(path_text.clone()),
         cn: leak_str(stem.clone()),
@@ -355,7 +419,7 @@ fn build_film(path: &Path, info: ProbeInfo, _ordinal: usize) -> (Film, Option<Th
         alt: leak_str(format!("《{stem}》视频画面")),
         year: probe::file_year(path),
         director: leak_str(folder),
-        genre: leak_str("本地视频"),
+        genre: leak_str(genre),
         duration: info.duration.ceil().max(0.0) as u32,
         progress: 0,
         res: leak_str(probe::res_label(info.height)),
@@ -365,7 +429,7 @@ fn build_film(path: &Path, info: ProbeInfo, _ordinal: usize) -> (Film, Option<Th
         rating: leak_str("—"),
         file: leak_str(file_name),
         path: leak_str(path_text),
-        sub: leak_str("本地文件 · 由内嵌 FFmpeg 直接解码"),
+        sub: leak_str(sub),
         want: false,
         chapters,
     };

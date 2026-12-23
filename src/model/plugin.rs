@@ -1,4 +1,4 @@
-//! 片库来源插件：内置「本地片库 / Jellyfin / Emby / Bilibili」四个来源。
+//! 片库来源插件：内置「本地片库 / Jellyfin / Emby / Bilibili / 抖音 / SMB 局域网共享」六个来源。
 //!
 //! P1 先落地来源注册表、启用状态、来源切换与演示条目（不发起任何网络请求）；
 //! 后续 P3–P6 在同一个 [`SourceId`] 与来源抽象上接入真实登录、片库拉取与播放。
@@ -16,10 +16,19 @@ pub enum SourceId {
     Jellyfin,
     Emby,
     Bilibili,
+    Douyin,
+    Smb,
 }
 
 impl SourceId {
-    pub const ALL: [Self; 4] = [Self::Local, Self::Jellyfin, Self::Emby, Self::Bilibili];
+    pub const ALL: [Self; 6] = [
+        Self::Local,
+        Self::Jellyfin,
+        Self::Emby,
+        Self::Bilibili,
+        Self::Douyin,
+        Self::Smb,
+    ];
 
     pub const fn index(self) -> usize {
         match self {
@@ -27,10 +36,12 @@ impl SourceId {
             Self::Jellyfin => 1,
             Self::Emby => 2,
             Self::Bilibili => 3,
+            Self::Douyin => 4,
+            Self::Smb => 5,
         }
     }
 
-    /// 在线媒体服务器来源对应的协议类型（本地 / Bilibili 返回 None）。
+    /// 在线媒体服务器来源对应的协议类型（本地 / Bilibili / 抖音返回 None）。
     pub const fn server_kind(self) -> Option<crate::media::jellyfin::ServerKind> {
         match self {
             Self::Jellyfin => Some(crate::media::jellyfin::ServerKind::Jellyfin),
@@ -50,6 +61,8 @@ impl SourceId {
             Self::Jellyfin => "Jellyfin",
             Self::Emby => "Emby",
             Self::Bilibili => "Bilibili",
+            Self::Douyin => "抖音",
+            Self::Smb => "SMB / 局域网共享",
         }
     }
 
@@ -60,6 +73,8 @@ impl SourceId {
             Self::Jellyfin => "Jellyfin",
             Self::Emby => "Emby",
             Self::Bilibili => "Bilibili",
+            Self::Douyin => "抖音",
+            Self::Smb => "SMB",
         }
     }
 
@@ -69,6 +84,8 @@ impl SourceId {
             Self::Jellyfin => "连接自建 Jellyfin 媒体服务器",
             Self::Emby => "连接 Emby 媒体服务器",
             Self::Bilibili => "扫码登录，同步收藏与稍后再看",
+            Self::Douyin => "粘贴网页端 Cookie，按需浏览推荐 / 搜索 / 历史 / 收藏",
+            Self::Smb => "连接多个局域网 SMB 共享文件夹",
         }
     }
 
@@ -78,6 +95,8 @@ impl SourceId {
             Self::Local => "切换",
             Self::Jellyfin | Self::Emby => "配置连接",
             Self::Bilibili => "扫码登录",
+            Self::Douyin => "填写 Cookie",
+            Self::Smb => "管理共享",
         }
     }
 
@@ -88,6 +107,8 @@ impl SourceId {
             Self::Jellyfin => "JELLYFIN 片库",
             Self::Emby => "EMBY 片库",
             Self::Bilibili => "BILIBILI 片库",
+            Self::Douyin => "抖音 片库",
+            Self::Smb => "SMB 片库",
         }
     }
 
@@ -98,6 +119,8 @@ impl SourceId {
             Self::Jellyfin => "Jellyfin 片库",
             Self::Emby => "Emby 片库",
             Self::Bilibili => "Bilibili 片库",
+            Self::Douyin => "抖音 片库",
+            Self::Smb => "SMB 片库",
         }
     }
 
@@ -108,6 +131,8 @@ impl SourceId {
             Self::Jellyfin => "P3",
             Self::Emby => "P4",
             Self::Bilibili => "P5",
+            Self::Douyin => "P8",
+            Self::Smb => "内置",
         }
     }
 
@@ -120,6 +145,12 @@ impl SourceId {
             Self::Bilibili => {
                 "点击「扫码登录」打开登录对话框，用哔哩哔哩客户端扫码；登录后同步稍后再看与收藏夹，Cookie 仅保存在本机用户目录。"
             }
+            Self::Douyin => {
+                "点击「填写 Cookie」粘贴抖音网页端（douyin.com）已登录的完整 Cookie 请求头；登录后可按需浏览推荐、搜索、历史与收藏并播放，Cookie 仅保存在本机用户目录。"
+            }
+            Self::Smb => {
+                "点击「管理共享」添加多个局域网 SMB 设备或共享文件夹（主机、共享名、可选子目录与账号）；macOS / Windows 自动挂载并扫描，密码仅保存在本机用户目录。"
+            }
         }
     }
 }
@@ -128,7 +159,7 @@ impl SourceId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PluginConfig {
     /// 顺序与 [`SourceId::ALL`] 一致；本地片库始终启用。
-    pub enabled: [bool; 4],
+    pub enabled: [bool; 6],
     pub active: SourceId,
 }
 
@@ -136,14 +167,14 @@ impl Default for PluginConfig {
     fn default() -> Self {
         Self {
             // 内置在线插件默认启用（状态为「待配置 / 未登录」），演示片库可直接切换预览。
-            enabled: [true, true, true, true],
+            enabled: [true, true, true, true, true, true],
             active: SourceId::Local,
         }
     }
 }
 
 static REGISTRY: RwLock<PluginConfig> = RwLock::new(PluginConfig {
-    enabled: [true, true, true, true],
+    enabled: [true, true, true, true, true, true],
     active: SourceId::Local,
 });
 
@@ -188,7 +219,7 @@ pub fn toggle(source: SourceId) -> bool {
 }
 
 /// 从持久化配置恢复启停与当前来源：本地始终启用；当前来源被停用时回退本地。
-pub fn restore(active: SourceId, enabled: [bool; 4]) {
+pub fn restore(active: SourceId, enabled: [bool; 6]) {
     let mut next = enabled;
     next[SourceId::Local.index()] = true;
     let active = if next[active.index()] {
@@ -260,6 +291,19 @@ pub fn status_short(source: SourceId) -> &'static str {
             super::bilibili::BilibiliStatus::Expired { .. } => "需登录",
             super::bilibili::BilibiliStatus::Unconfigured => "未登录",
         },
+        SourceId::Douyin => match super::douyin::status() {
+            super::douyin::DouyinStatus::LoggedIn { .. } => "已登录",
+            super::douyin::DouyinStatus::Expired { .. } => "需登录",
+            super::douyin::DouyinStatus::Unconfigured => "未登录",
+        },
+        SourceId::Smb => match super::smb::status() {
+            super::smb::SmbStatus::Unconfigured => "待配置",
+            super::smb::SmbStatus::Configured => "待扫描",
+            super::smb::SmbStatus::Scanning => "连接中",
+            super::smb::SmbStatus::Ready { failed: 0, .. } => "已连接",
+            super::smb::SmbStatus::Ready { .. } => "部分可用",
+            super::smb::SmbStatus::Failed { .. } => "需检查",
+        },
     }
 }
 
@@ -292,6 +336,39 @@ pub fn status_detail(source: SourceId) -> String {
             super::bilibili::BilibiliStatus::Expired { .. } => "已启用 · 登录已过期".to_owned(),
             super::bilibili::BilibiliStatus::Unconfigured => "已启用 · 未登录".to_owned(),
         },
+        SourceId::Douyin => match super::douyin::status() {
+            super::douyin::DouyinStatus::LoggedIn { nickname, .. } => {
+                format!("已登录 · {nickname} · 按需加载")
+            }
+            super::douyin::DouyinStatus::Expired { .. } => "已启用 · 登录已过期".to_owned(),
+            super::douyin::DouyinStatus::Unconfigured => "已启用 · 未登录".to_owned(),
+        },
+        SourceId::Smb => {
+            let shares = super::smb::prefs().shares.len();
+            match super::smb::status() {
+                super::smb::SmbStatus::Unconfigured => "已启用 · 未添加共享".to_owned(),
+                super::smb::SmbStatus::Configured => {
+                    format!("已启用 · {shares} 个共享 · 待扫描")
+                }
+                super::smb::SmbStatus::Scanning => {
+                    format!("已启用 · 正在连接 {shares} 个共享…")
+                }
+                super::smb::SmbStatus::Ready {
+                    shares,
+                    films,
+                    failed,
+                } => {
+                    if failed > 0 {
+                        format!("已连接 · {shares} 个共享 · {films} 部影片 · {failed} 个失败")
+                    } else {
+                        format!("已连接 · {shares} 个共享 · {films} 部影片")
+                    }
+                }
+                super::smb::SmbStatus::Failed { message } => {
+                    format!("已启用 · {message}")
+                }
+            }
+        }
     }
 }
 
@@ -465,6 +542,100 @@ const BILIBILI_FILMS: [Film; 2] = [
     },
 ];
 
+const DOUYIN_FILMS: [Film; 2] = [
+    Film {
+        id: "douyin-demo-tech",
+        cn: "一分钟看懂芯片制造",
+        en: "DOUYIN DEMO",
+        img: "placeholder.jpg",
+        alt: "《一分钟看懂芯片制造》演示封面",
+        year: 2026,
+        director: "抖音作者 · 演示",
+        genre: "知识 / 科技",
+        duration: 185,
+        progress: 0,
+        res: "1080P",
+        spec: "抖音 Web · MP4 直链",
+        audio: "AAC 2.0",
+        size: "—",
+        rating: "—",
+        file: "douyin-demo-tech.mp4",
+        path: "https://www.douyin.com/video/demo",
+        sub: "演示条目 · 登录后动态加载",
+        want: false,
+        chapters: MAIN_CHAPTER,
+    },
+    Film {
+        id: "douyin-demo-food",
+        cn: "街头小馆的一碗面",
+        en: "DOUYIN DEMO 2",
+        img: "placeholder.jpg",
+        alt: "《街头小馆的一碗面》演示封面",
+        year: 2026,
+        director: "抖音作者 · 演示",
+        genre: "美食 / 生活",
+        duration: 96,
+        progress: 0,
+        res: "1080P",
+        spec: "抖音 Web · MP4 直链",
+        audio: "AAC 2.0",
+        size: "—",
+        rating: "—",
+        file: "douyin-demo-food.mp4",
+        path: "https://www.douyin.com/video/demo2",
+        sub: "演示条目 · 登录后动态加载",
+        want: false,
+        chapters: MAIN_CHAPTER,
+    },
+];
+
+const SMB_FILMS: [Film; 2] = [
+    Film {
+        id: "smb-demo-nas",
+        cn: "客厅 NAS · 示例影片",
+        en: "SMB DEMO",
+        img: "placeholder.jpg",
+        alt: "《客厅 NAS · 示例影片》演示封面",
+        year: 2026,
+        director: "SMB 共享 · 演示",
+        genre: "SMB · 局域网共享",
+        duration: 5400,
+        progress: 0,
+        res: "4K",
+        spec: "SMB 共享 · 自动挂载后由 FFmpeg 解码",
+        audio: "AAC 2.0",
+        size: "—",
+        rating: "—",
+        file: "demo.mkv",
+        path: "smb://nas.local/video/demo.mkv",
+        sub: "演示条目 · 添加共享后扫描",
+        want: false,
+        chapters: MAIN_CHAPTER,
+    },
+    Film {
+        id: "smb-demo-room",
+        cn: "书房共享 · 示例影片",
+        en: "SMB DEMO 2",
+        img: "placeholder.jpg",
+        alt: "《书房共享 · 示例影片》演示封面",
+        year: 2026,
+        director: "SMB 共享 · 演示",
+        genre: "SMB · 局域网共享",
+        duration: 3120,
+        progress: 0,
+        res: "1080P",
+        spec: "SMB 共享 · 自动挂载后由 FFmpeg 解码",
+        audio: "AAC 2.0",
+        size: "—",
+        rating: "—",
+        file: "demo2.mp4",
+        path: "smb://nas.local/movies/demo2.mp4",
+        sub: "演示条目 · 添加共享后扫描",
+        want: false,
+        chapters: MAIN_CHAPTER,
+    },
+];
+
 /// 在线来源的 P1 演示片库；本地来源返回 None（走 `film::library()` 的本地数据）。
 pub fn mock_films(source: SourceId) -> Option<&'static [Film]> {
     match source {
@@ -472,5 +643,7 @@ pub fn mock_films(source: SourceId) -> Option<&'static [Film]> {
         SourceId::Jellyfin => Some(&JELLYFIN_FILMS),
         SourceId::Emby => Some(&EMBY_FILMS),
         SourceId::Bilibili => Some(&BILIBILI_FILMS),
+        SourceId::Douyin => Some(&DOUYIN_FILMS),
+        SourceId::Smb => Some(&SMB_FILMS),
     }
 }

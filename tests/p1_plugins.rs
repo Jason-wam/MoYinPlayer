@@ -50,7 +50,7 @@ fn plugin_registry_defaults_toggle_switch_and_library_switching() {
 
     let cfg = plugin::config();
     assert_eq!(cfg.active, SourceId::Local);
-    assert_eq!(cfg.enabled, [true, true, true, true]);
+    assert_eq!(cfg.enabled, [true, true, true, true, true, true]);
     assert_eq!(film::library().len(), 8);
     assert_eq!(library::total_count(), 24);
     let overlay = library::LibraryOverlay::default();
@@ -382,12 +382,13 @@ fn rail_plugin_sources_and_plugin_panel_interactions() {
     assert!(has_text(&texts, "片库插件"));
     assert!(has_text(
         &texts,
-        "SOURCE PLUGINS · 4 个内置来源 · 4 个已启用"
+        "SOURCE PLUGINS · 6 个内置来源 · 6 个已启用"
     ));
     assert!(has_text(&texts, "本地片库"));
     assert!(has_text(&texts, "Jellyfin"));
     assert!(has_text(&texts, "Emby"));
     assert!(has_text(&texts, "Bilibili"));
+    assert!(has_text(&texts, "抖音"));
     assert!(has_text(&texts, "配置连接"));
     assert!(has_text(&texts, "扫码登录"));
     assert!(has_text(&texts, "当前"));
@@ -450,7 +451,7 @@ fn rail_plugin_sources_and_plugin_panel_interactions() {
     assert!(has_text(&texts, "已停用 · 可在需要时启用"));
     assert!(has_text(
         &texts,
-        "SOURCE PLUGINS · 4 个内置来源 · 3 个已启用"
+        "SOURCE PLUGINS · 6 个内置来源 · 5 个已启用"
     ));
 
     // 本地片库不可停用：面板里本地卡片没有开关

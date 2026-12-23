@@ -255,7 +255,12 @@ pub fn draw(v: &mut View, rect: Rect) {
     let area_top = folder_rect.bottom() + 12.0;
     let area_bottom = offline_top - 8.0;
     let avail = area_bottom - area_top;
-    if avail >= 144.0 {
+    if avail >= 176.0 {
+        let source_count = SourceId::ALL.len() as f32;
+        let source_rows_top = area_top + 14.0 + 16.0 + 6.0;
+        let source_row_h = ((area_bottom - source_rows_top - (source_count - 1.0) * row_gap)
+            / source_count)
+            .clamp(20.0, 40.0);
         let p = v.painter();
         p.line_segment(
             [
@@ -293,8 +298,8 @@ pub fn draw(v: &mut View, rect: Rect) {
         let rows_top = head_top + 16.0 + 6.0;
         for (i, source) in SourceId::ALL.into_iter().enumerate() {
             let row = Rect::from_min_size(
-                Pos2::new(sec_x, rows_top + i as f32 * (row_h + row_gap)),
-                Vec2::new(sec_w, row_h),
+                Pos2::new(sec_x, rows_top + i as f32 * (source_row_h + row_gap)),
+                Vec2::new(sec_w, source_row_h),
             );
             let (hover, clicked) = v.click(("rail-source-item", i), row);
             if clicked {
@@ -328,7 +333,8 @@ pub fn draw(v: &mut View, rect: Rect) {
                 match source {
                     SourceId::Local => Icon::HardDrives,
                     SourceId::Jellyfin | SourceId::Emby => Icon::MonitorPlay,
-                    SourceId::Bilibili => Icon::Play,
+                    SourceId::Bilibili | SourceId::Douyin => Icon::Play,
+                    SourceId::Smb => Icon::HardDrives,
                 },
                 Rect::from_min_size(
                     Pos2::new(row.left() + 10.0, row.center().y - 9.0),
@@ -455,7 +461,10 @@ pub fn draw(v: &mut View, rect: Rect) {
     let remote = crate::model::film::using_remote_library()
         || (crate::model::film::using_real_library()
             && crate::model::film::path_is_remote(v.state.film().path));
-    let (status_title, status_lines) = if remote {
+    let smb_playing = plugin::active() == SourceId::Smb;
+    let (status_title, status_lines) = if smb_playing {
+        ("局域网播放", ["SMB 共享直连", "需保持同一局域网"])
+    } else if remote {
         ("网络播放", ["内嵌 FFmpeg 直连", "需保持网络连接"])
     } else {
         ("本机播放", ["0 上传 · 0 追踪", "断网也能完整使用"])

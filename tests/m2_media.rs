@@ -116,6 +116,7 @@ fn embedded_engine_plays_pauses_seeks_rates_and_switches_audio() {
     );
     let snap = engine.snapshot();
     assert!(snap.error.is_none(), "error={:?}", snap.error);
+    assert!(snap.ready, "发布首帧后快照应标记 ready，供 UI 结束 loading");
     let frame = snap.frame.expect("应发布视频帧");
     assert!(frame.width <= 1280 && frame.height <= 720);
     assert_eq!(frame.width, 640);

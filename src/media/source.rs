@@ -24,6 +24,8 @@ pub enum MediaLocation {
 pub struct MediaSource {
     pub location: MediaLocation,
     pub headers: Vec<(String, String)>,
+    /// 自定义 User-Agent；为空时沿用播放器默认 UA。
+    pub user_agent: Option<String>,
 }
 
 impl MediaSource {
@@ -31,6 +33,7 @@ impl MediaSource {
         Self {
             location: MediaLocation::Local(path.into()),
             headers: Vec::new(),
+            user_agent: None,
         }
     }
 
@@ -38,6 +41,7 @@ impl MediaSource {
         Self {
             location: MediaLocation::Remote(url.into()),
             headers: Vec::new(),
+            user_agent: None,
         }
     }
 
@@ -52,6 +56,11 @@ impl MediaSource {
 
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
         self
     }
 
@@ -121,7 +130,10 @@ pub fn open_input(
                 .clamp(1, u128::from(u32::MAX))
                 .to_string();
             options.set("rw_timeout", &timeout_us);
-            options.set("user_agent", "Shutter/0.2");
+            options.set(
+                "user_agent",
+                media.user_agent.as_deref().unwrap_or("Shutter/0.2"),
+            );
             if !media.headers.is_empty() {
                 let joined: String = media
                     .headers

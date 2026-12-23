@@ -1,21 +1,25 @@
-//! Bilibili 个人片库（P5）：登录状态、凭据槽位、片库缓存 / 海报与 `Film` 映射。
+//! Bilibili 个人片库与直链播放缓存：登录状态、凭据槽位、片库缓存 / 海报与 `Film` 映射。
 //!
 //! - 凭据：Cookie 只写入配置目录的 `credentials.json` 槽位 `bilibili:default`（Unix 0600），
 //!   不写入 `state.json`；`state.json` 只保存非敏感偏好（`mid`、`uname`）。
 //! - 缓存：`bilibili_library.json` 与 `bilibili-posters/`，与 Jellyfin / Emby 完全隔离。
 //! - 映射：稍后再看 → `want = true`（进入「待看清单」分类），收藏夹 → `genre = 收藏夹 · 文件夹名`；
-//!   影片 id 前缀 `bili-`，地址暂为 Bilibili 视频页（直链播放在 P6 接入）。
+//!   影片 id 前缀 `bili-`，`path` 保留视频页地址，直链解析结果按 `bvid` 在内存中短期缓存。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use super::film::{Chapter, Film};
 use super::jellyfin::{self, decode_poster_rgba, PosterRgba};
-use crate::media::bilibili::{year_from_unix, BiliSource, BilibiliFetch, RemoteBiliVideo};
+use crate::media::bilibili::{
+    year_from_unix, BiliSource, BilibiliFetch, DownloadedBiliCover, PlayUrl, RemoteBiliVideo,
+};
 
 pub const CREDENTIAL_SLOT_KEY: &str = "bilibili";
 pub const CREDENTIAL_REF: &str = "bilibili:default";
@@ -23,6 +27,9 @@ const CACHE_FILE: &str = "bilibili_library.json";
 const POSTER_DIR: &str = "bilibili-posters";
 const CACHE_VERSION: u32 = 1;
 const PLACEHOLDER_IMAGE: &str = "placeholder.jpg";
+const BILIBILI_SPEC: &str = "Bilibili Web · MP4 直链";
+/// 直链解析结果缓存时长；Bilibili 直链带时效签名，过期后重新解析。
+pub const STREAM_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 static MAIN_CHAPTER: [Chapter; 1] = [Chapter {
     name: "正片",
@@ -64,6 +71,9 @@ impl BilibiliStatus {
         matches!(self, Self::LoggedIn { .. })
     }
 }
+
+/// 播放器下方合集栏展示的影片视图。
+pub type BiliCollectionView = super::collection::CollectionView;
 
 #[derive(Clone, Debug)]
 struct Runtime {
@@ -114,6 +124,126 @@ pub fn cookie() -> Option<String> {
 pub fn reset_runtime() {
     let mut guard = lock_write();
     *guard = new_runtime();
+    clear_play_cache();
+    clear_collections();
+}
+
+// ── 直链解析缓存（按 bvid，内存短期保存）────────────────────────────────
+
+struct CachedPlay {
+    play: PlayUrl,
+    fetched_at: Instant,
+}
+
+fn stream_cache() -> &'static Mutex<HashMap<String, CachedPlay>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedPlay>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_stream_cache() -> MutexGuard<'static, HashMap<String, CachedPlay>> {
+    stream_cache().lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// 读取未过期的直链缓存；过期条目顺手移除。
+pub fn cached_play(bvid: &str) -> Option<PlayUrl> {
+    if bvid.trim().is_empty() {
+        return None;
+    }
+    let mut guard = lock_stream_cache();
+    if let Some(entry) = guard.get(bvid) {
+        if entry.fetched_at.elapsed() < STREAM_CACHE_TTL {
+            return Some(entry.play.clone());
+        }
+        guard.remove(bvid);
+    }
+    None
+}
+
+/// 写入直链缓存（同一 `bvid` 覆盖旧结果）。
+pub fn store_play(bvid: &str, play: &PlayUrl) {
+    if bvid.trim().is_empty() {
+        return;
+    }
+    let mut guard = lock_stream_cache();
+    guard.insert(
+        bvid.to_owned(),
+        CachedPlay {
+            play: play.clone(),
+            fetched_at: Instant::now(),
+        },
+    );
+}
+
+/// 使某部影片的直链缓存失效（播放失败或重新解析前调用）。
+pub fn invalidate_play(bvid: &str) {
+    lock_stream_cache().remove(bvid);
+}
+
+/// 清空全部直链缓存。
+pub fn clear_play_cache() {
+    lock_stream_cache().clear();
+}
+
+/// 合集缓存：同一个合集的每一集 bvid 都指向同一份合集视图，切集时合集栏不会消失。
+fn collection_cache() -> &'static RwLock<HashMap<String, BiliCollectionView>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, BiliCollectionView>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn store_collection(owner_bvid: &str, title: &str, videos: &[RemoteBiliVideo]) {
+    if videos.len() < 2 {
+        return;
+    }
+    let title = title.trim();
+    let view = BiliCollectionView {
+        source: super::plugin::SourceId::Bilibili,
+        title: if title.is_empty() {
+            "视频合集".to_owned()
+        } else {
+            title.to_owned()
+        },
+        films: videos.iter().map(remote_to_film).collect(),
+    };
+    let mut guard = collection_cache()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    for video in videos {
+        guard.insert(video.bvid.clone(), view.clone());
+    }
+    if !owner_bvid.trim().is_empty() {
+        guard.insert(owner_bvid.trim().to_owned(), view);
+    }
+}
+
+pub fn collection_for_bvid(bvid: &str) -> Option<BiliCollectionView> {
+    if bvid.trim().is_empty() {
+        return None;
+    }
+    collection_cache()
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(bvid.trim())
+        .cloned()
+}
+
+pub fn collection_for_film_id(film_id: &str) -> Option<BiliCollectionView> {
+    let bvid = bvid_from_film_id(film_id)?;
+    collection_for_bvid(bvid)
+}
+
+pub fn clear_collections() {
+    collection_cache()
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
+}
+
+/// 从内部影片 id（`bili-<bvid>`）还原 `bvid`。
+pub fn bvid_from_film_id(film_id: &str) -> Option<&str> {
+    film_id
+        .strip_prefix("bili-")
+        .map(str::trim)
+        .filter(|bvid| !bvid.is_empty())
 }
 
 pub fn set_prefs(prefs: BilibiliPrefs) {
@@ -213,6 +343,8 @@ pub struct CachedBiliFilm {
     pub sub: String,
     #[serde(default)]
     pub want: bool,
+    #[serde(default)]
+    pub progress: u32,
     pub poster_file: Option<String>,
 }
 
@@ -257,7 +389,7 @@ fn fnv1a(text: &str) -> u32 {
     hash
 }
 
-fn poster_file_name(film_id: &str) -> String {
+pub fn poster_file_name(film_id: &str) -> String {
     let mut prefix: String = film_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -285,6 +417,31 @@ fn remote_to_cached(video: &RemoteBiliVideo, poster_file: Option<String>) -> Cac
             format!("Bilibili · 收藏夹「{folder_name}」 · {}", video.uploader),
             false,
         ),
+        BiliSource::Recommend => (
+            "首页推荐".to_owned(),
+            format!("Bilibili · 首页推荐 · {}", video.uploader),
+            false,
+        ),
+        BiliSource::Category { name, .. } => (
+            format!("分区 · {name}"),
+            format!("Bilibili · 分区「{name}」 · {}", video.uploader),
+            false,
+        ),
+        BiliSource::Search { keyword } => (
+            format!("搜索 · {keyword}"),
+            format!("Bilibili · 搜索「{keyword}」 · {}", video.uploader),
+            false,
+        ),
+        BiliSource::History => (
+            "观看历史".to_owned(),
+            format!("Bilibili · 观看历史 · {}", video.uploader),
+            false,
+        ),
+        BiliSource::Collection { name } => (
+            format!("合集 · {name}"),
+            format!("Bilibili · 合集「{name}」 · {}", video.uploader),
+            false,
+        ),
     };
     CachedBiliFilm {
         id: film_id_for(&video.bvid),
@@ -297,7 +454,7 @@ fn remote_to_cached(video: &RemoteBiliVideo, poster_file: Option<String>) -> Cac
         genre,
         duration: video.duration,
         res: "1080P+".to_owned(),
-        spec: "Bilibili Web · 直链播放将在 P6 接入".to_owned(),
+        spec: BILIBILI_SPEC.to_owned(),
         audio: "AAC 2.0".to_owned(),
         size: "—".to_owned(),
         rating: "—".to_owned(),
@@ -305,11 +462,39 @@ fn remote_to_cached(video: &RemoteBiliVideo, poster_file: Option<String>) -> Cac
         path: format!("https://www.bilibili.com/video/{}", video.bvid),
         sub,
         want,
+        progress: video.progress,
         poster_file,
     }
 }
 
+/// 将浏览接口返回的视频直接转换为界面 `Film`（字符串按需泄漏，加载页数有限）。
+pub fn remote_to_film(video: &RemoteBiliVideo) -> Film {
+    let cached = remote_to_cached(video, None);
+    cached_to_film(&cached)
+}
+
+/// 写入浏览页下载的封面字节到 `bilibili-posters/`（由 `Assets` 后台解码显示）。
+pub fn write_poster_bytes(config_dir: &Path, cover: &DownloadedBiliCover) -> Result<(), String> {
+    let dir = poster_dir(config_dir);
+    fs::create_dir_all(&dir).map_err(|err| format!("创建海报缓存目录失败：{err}"))?;
+    let file = dir.join(poster_file_name(&cover.film_id));
+    fs::write(&file, &cover.bytes).map_err(|err| format!("写入海报缓存失败：{err}"))
+}
+
+/// 影片封面是否已缓存到 `bilibili-posters/`。
+pub fn has_poster(config_dir: &Path, film_id: &str) -> bool {
+    poster_dir(config_dir)
+        .join(poster_file_name(film_id))
+        .is_file()
+}
+
 fn cached_to_film(cached: &CachedBiliFilm) -> Film {
+    // 旧版缓存里的 spec 仍写着「P6 接入」，展示时统一改为直链播放说明。
+    let spec = if cached.spec.contains("P6") || cached.spec.trim().is_empty() {
+        BILIBILI_SPEC
+    } else {
+        cached.spec.as_str()
+    };
     Film {
         id: leak(cached.id.clone()),
         cn: leak(cached.cn.clone()),
@@ -320,9 +505,9 @@ fn cached_to_film(cached: &CachedBiliFilm) -> Film {
         director: leak(cached.director.clone()),
         genre: leak(cached.genre.clone()),
         duration: cached.duration,
-        progress: 0,
+        progress: cached.progress,
         res: leak(cached.res.clone()),
-        spec: leak(cached.spec.clone()),
+        spec: leak(spec.to_owned()),
         audio: leak(cached.audio.clone()),
         size: leak(cached.size.clone()),
         rating: leak(cached.rating.clone()),
@@ -366,6 +551,25 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
 
 /// 把一次登录 + 片库拉取结果落盘：保存 Cookie、海报与片库缓存，并更新运行期状态。
 pub fn commit_fetch(config_dir: &Path, cookie: &str, fetch: &BilibiliFetch) -> InstalledBilibili {
+    commit_fetch_inner(config_dir, cookie, fetch, true)
+}
+
+/// 提交 B 站片库的异步图片版本：封面字节直接写入缓存，不在 UI 线程解码；
+/// 界面绘制到对应视频时由 `Assets` 按需读取并后台解码。
+pub fn commit_fetch_lazy(
+    config_dir: &Path,
+    cookie: &str,
+    fetch: &BilibiliFetch,
+) -> InstalledBilibili {
+    commit_fetch_inner(config_dir, cookie, fetch, false)
+}
+
+fn commit_fetch_inner(
+    config_dir: &Path,
+    cookie: &str,
+    fetch: &BilibiliFetch,
+    decode_posters: bool,
+) -> InstalledBilibili {
     let poster_dir = poster_dir(config_dir);
     let mut storage_warning: Option<String> = None;
     if !fetch.posters.is_empty() {
@@ -378,19 +582,30 @@ pub fn commit_fetch(config_dir: &Path, cookie: &str, fetch: &BilibiliFetch) -> I
     let mut posters: Vec<(String, PosterRgba)> = Vec::new();
     let mut poster_decode_failures = 0usize;
     for cover in &fetch.posters {
-        let Some(decoded) = decode_poster_rgba(&cover.bytes) else {
-            poster_decode_failures += 1;
-            continue;
+        let decoded = if decode_posters {
+            match decode_poster_rgba(&cover.bytes) {
+                Some(decoded) => Some(decoded),
+                None => {
+                    poster_decode_failures += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
         };
         let file_name = poster_file_name(&cover.film_id);
         match fs::write(poster_dir.join(&file_name), &cover.bytes) {
             Ok(()) => {
                 poster_files.insert(cover.film_id.clone(), file_name);
-                posters.push((cover.film_id.clone(), decoded));
+                if let Some(decoded) = decoded {
+                    posters.push((cover.film_id.clone(), decoded));
+                }
             }
             Err(err) => {
                 storage_warning = Some(format!("海报缓存写入失败：{err}"));
-                posters.push((cover.film_id.clone(), decoded));
+                if let Some(decoded) = decoded {
+                    posters.push((cover.film_id.clone(), decoded));
+                }
             }
         }
     }
@@ -449,6 +664,20 @@ fn read_cache(path: &Path) -> Result<Option<LibraryCache>, String> {
 
 /// 启动恢复：读取已保存的 Cookie 与片库缓存，恢复登录状态、片库与海报。
 pub fn prepare_startup(config_dir: &Path, configured: &BilibiliPrefs) -> StartupBilibili {
+    prepare_startup_inner(config_dir, configured, true)
+}
+
+/// 启动恢复的异步图片版本：恢复账号、片库与收藏列表，但不读取 / 解码缓存封面；
+/// 封面由 `Assets` 在界面绘制到对应视频时按需后台加载。
+pub fn prepare_startup_lazy(config_dir: &Path, configured: &BilibiliPrefs) -> StartupBilibili {
+    prepare_startup_inner(config_dir, configured, false)
+}
+
+fn prepare_startup_inner(
+    config_dir: &Path,
+    configured: &BilibiliPrefs,
+    decode_posters: bool,
+) -> StartupBilibili {
     let reset = |status: BilibiliStatus, warning: Option<String>| -> StartupBilibili {
         let mut guard = lock_write();
         guard.status = status.clone();
@@ -483,10 +712,12 @@ pub fn prepare_startup(config_dir: &Path, configured: &BilibiliPrefs) -> Startup
             let mut films = Vec::with_capacity(cache.films.len());
             let mut posters = Vec::new();
             for cached in &cache.films {
-                if let Some(file) = cached.poster_file.as_deref() {
-                    if let Ok(bytes) = fs::read(poster_dir.join(file)) {
-                        if let Some(decoded) = decode_poster_rgba(&bytes) {
-                            posters.push((cached.id.clone(), decoded));
+                if decode_posters {
+                    if let Some(file) = cached.poster_file.as_deref() {
+                        if let Ok(bytes) = fs::read(poster_dir.join(file)) {
+                            if let Some(decoded) = decode_poster_rgba(&bytes) {
+                                posters.push((cached.id.clone(), decoded));
+                            }
                         }
                     }
                 }

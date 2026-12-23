@@ -58,7 +58,7 @@ fn reset_world() -> ResetGuard {
 fn rich_config() -> AppConfig {
     let mut cfg = AppConfig::default();
     cfg.active_source = SourceId::Jellyfin;
-    cfg.enabled = [true, true, false, true];
+    cfg.enabled = [true, true, false, true, true, true];
     cfg.settings = Settings {
         hardware_decode: false,
         auto_subtitle: false,
@@ -192,7 +192,7 @@ fn corrupt_or_unsupported_config_falls_back_and_fields_are_normalized() {
     let cfg = loaded.config;
     assert_eq!(cfg.version, CONFIG_VERSION);
     // 本地始终启用；当前来源 Jellyfin 被停用 → 回退本地
-    assert_eq!(cfg.enabled, [true, false, true, true]);
+    assert_eq!(cfg.enabled, [true, false, true, true, true, true]);
     assert_eq!(cfg.active_source, SourceId::Local);
     assert_eq!(cfg.volume, 100);
     assert!(cfg.muted);
@@ -218,7 +218,7 @@ fn corrupt_or_unsupported_config_falls_back_and_fields_are_normalized() {
     assert!(partial.warning.is_none());
     assert_eq!(partial.config.volume, 55);
     assert_eq!(partial.config.active_source, SourceId::Local);
-    assert_eq!(partial.config.enabled, [true, true, true, true]);
+    assert_eq!(partial.config.enabled, [true, true, true, true, true, true]);
     assert_eq!(partial.config.settings, Settings::default());
 }
 
@@ -300,7 +300,7 @@ fn playback_state_captures_and_restores_preferences_progress_and_source() {
 
     // 停用来源 + 停用插件：当前来源回退本地，启用状态保留
     let mut disabled = jf_cfg.clone();
-    disabled.enabled = [true, false, true, false];
+    disabled.enabled = [true, false, true, false, true, true];
     config::save_to(&path, &disabled).unwrap();
     let disabled_loaded = config::load_from(&path);
     assert_eq!(disabled_loaded.config.active_source, SourceId::Local);
@@ -310,7 +310,7 @@ fn playback_state_captures_and_restores_preferences_progress_and_source() {
     assert_eq!(fallback.film_count(), 8);
     assert_eq!(
         plugin::config().enabled,
-        [true, false, true, false],
+        [true, false, true, false, true, true],
         "停用状态应随配置恢复"
     );
     assert_eq!(fallback.side_tab, SideTab::Queue);

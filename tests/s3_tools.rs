@@ -156,10 +156,10 @@ fn popover_and_immersive_transitions() {
 
     state.apply(PlaybackAction::ToggleImmersive, 2.0);
     assert!(state.immersive);
-    assert_eq!(state.active_toast(2.0).unwrap().message, "已进入沉浸模式");
+    assert_eq!(state.active_toast(2.0).unwrap().message, "已进入全屏播放");
     state.apply(PlaybackAction::ToggleImmersive, 2.5);
     assert!(!state.immersive);
-    assert_eq!(state.active_toast(2.5).unwrap().message, "已退出沉浸模式");
+    assert_eq!(state.active_toast(2.5).unwrap().message, "已退出全屏播放");
 }
 
 #[test]
@@ -331,8 +331,8 @@ fn has_text(texts: &[String], needle: &str) -> bool {
 #[test]
 fn favorite_and_bookmark_buttons_work_from_header() {
     let mut h = Harness::new();
-    let fav_pos = Pos2::new(968.0, 618.0);
-    let bookmark_pos = Pos2::new(1061.0, 618.0);
+    let fav_pos = Pos2::new(968.0, 700.0);
+    let bookmark_pos = Pos2::new(1061.0, 700.0);
 
     h.click(fav_pos);
     assert!(h.state.favorites[0]);
@@ -364,7 +364,7 @@ fn favorite_and_bookmark_buttons_work_from_header() {
 fn audio_popover_selects_track_without_click_through() {
     let mut h = Harness::new();
     // 音轨按钮位于工具区第二项
-    h.click(Pos2::new(955.0, 781.0));
+    h.click(Pos2::new(955.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Audio));
     let texts = h.frame();
     assert!(has_text(&texts, "声音与字幕"));
@@ -372,9 +372,9 @@ fn audio_popover_selects_track_without_click_through() {
     assert!(has_text(&texts, "AAC 2.0 · 导演评论"));
     assert!(has_text(&texts, "外挂字幕 · 简体中文"));
 
-    // 第二行音轨位于 (950, 614)，正下方是「收藏」按钮（x 932..1005, y 600..636）：
+    // 第二行音轨位于 (950, 696)，正下方是「收藏」按钮（x 932..1005, y 600..636）：
     // 浮层应吃掉这次点击，不能顺带触发收藏。
-    h.click(Pos2::new(950.0, 614.0));
+    h.click(Pos2::new(950.0, 696.0));
     assert_eq!(h.state.audio_track, 1);
     assert_eq!(h.state.popover, None);
     assert!(!h.state.favorites[0], "浮层内的点击不得穿透到收藏按钮");
@@ -389,15 +389,15 @@ fn subtitle_track_selection_blocks_timeline_and_outside_click_closes() {
     let mut h = Harness::new();
     let start = h.state.position;
 
-    h.click(Pos2::new(955.0, 781.0));
+    h.click(Pos2::new(955.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Audio));
 
     // 点浮层背景空白处（标题右侧）不关闭
-    h.click(Pos2::new(900.0, 542.0));
+    h.click(Pos2::new(900.0, 624.0));
     assert_eq!(h.state.popover, Some(Popover::Audio));
 
-    // 选「关闭字幕」位于 (850, 709)，正下方是时间轴轨道（y 700..728）：不得触发 seek
-    h.click(Pos2::new(850.0, 709.0));
+    // 选「关闭字幕」位于 (850, 791)，正下方是时间轴轨道（y 700..728）：不得触发 seek
+    h.click(Pos2::new(850.0, 791.0));
     assert!(!h.state.subtitles);
     assert_eq!(h.state.subtitle_track, 1);
     assert_eq!(h.state.popover, None);
@@ -411,24 +411,24 @@ fn subtitle_track_selection_blocks_timeline_and_outside_click_closes() {
     assert!(!has_text(&texts, "别回头，灯还亮着。"));
 
     // 再打开后点浮层外部（片名空白处）关闭，不改变选项
-    h.click(Pos2::new(955.0, 781.0));
+    h.click(Pos2::new(955.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Audio));
-    h.click(Pos2::new(350.0, 612.0));
+    h.click(Pos2::new(350.0, 694.0));
     assert_eq!(h.state.popover, None);
     assert_eq!(h.state.audio_track, 0, "点外部不应改动音轨选择");
     assert_eq!(h.state.subtitle_track, 1);
 
     // 再点同一按钮也会收起
-    h.click(Pos2::new(955.0, 781.0));
+    h.click(Pos2::new(955.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Audio));
-    h.click(Pos2::new(955.0, 781.0));
+    h.click(Pos2::new(955.0, 856.0));
     assert_eq!(h.state.popover, None);
 }
 
 #[test]
 fn settings_popover_toggles_switches_and_esc_closes() {
     let mut h = Harness::new();
-    h.click(Pos2::new(1054.0, 781.0));
+    h.click(Pos2::new(1054.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Settings));
     let texts = h.frame();
     assert!(has_text(&texts, "播放设置"));
@@ -442,8 +442,8 @@ fn settings_popover_toggles_switches_and_esc_closes() {
     assert!(has_text(&texts, "原帧率输出"));
     assert!(has_text(&texts, "23.976 fps 直通显示"));
 
-    // 第一行（硬件解码）中心约 (900, 582)
-    h.click(Pos2::new(900.0, 582.0));
+    // 第一行（硬件解码）中心约 (900, 664)
+    h.click(Pos2::new(900.0, 664.0));
     assert!(!h.state.settings.hardware_decode);
     assert_eq!(h.toast(), Some("硬件解码：已关闭"));
     assert_eq!(
@@ -452,20 +452,20 @@ fn settings_popover_toggles_switches_and_esc_closes() {
         "切开关不应关闭浮层"
     );
 
-    // 第四行（原帧率输出）中心约 (900, 708)
-    h.click(Pos2::new(900.0, 708.0));
+    // 第四行（原帧率输出）中心约 (900, 790)
+    h.click(Pos2::new(900.0, 790.0));
     assert!(h.state.settings.original_frame_rate);
     assert_eq!(h.toast(), Some("原帧率输出：已开启"));
     assert_eq!(h.state.popover, Some(Popover::Settings));
 
     // 点外部（片名区）关闭并保留开关状态
-    h.click(Pos2::new(350.0, 612.0));
+    h.click(Pos2::new(350.0, 694.0));
     assert_eq!(h.state.popover, None);
     assert!(!h.state.settings.hardware_decode);
     assert!(h.state.settings.original_frame_rate);
 
     // 重新打开后 Esc 关闭
-    h.click(Pos2::new(1054.0, 781.0));
+    h.click(Pos2::new(1054.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Settings));
     h.key(Key::Escape);
     assert_eq!(h.state.popover, None);
@@ -475,14 +475,14 @@ fn settings_popover_toggles_switches_and_esc_closes() {
 #[test]
 fn esc_closes_popover_before_exiting_immersive() {
     let mut h = Harness::new();
-    h.click(Pos2::new(1054.0, 781.0));
+    h.click(Pos2::new(1054.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Settings));
 
     // F 进入沉浸（浮层保持打开）
     h.key(Key::F);
     assert!(h.state.immersive);
     assert_eq!(h.state.popover, Some(Popover::Settings));
-    assert_eq!(h.toast(), Some("已进入沉浸模式"));
+    assert_eq!(h.toast(), Some("已进入全屏播放"));
     let texts = h.frame();
     assert!(!has_text(&texts, "接下来播放"), "沉浸模式应隐藏右栏");
     assert!(!has_text(&texts, "本地来源"), "沉浸模式应隐藏左栏");
@@ -495,19 +495,19 @@ fn esc_closes_popover_before_exiting_immersive() {
     // 第二次 Esc：退沉浸，左右栏恢复
     h.key(Key::Escape);
     assert!(!h.state.immersive);
-    assert_eq!(h.toast(), Some("已退出沉浸模式"));
+    assert_eq!(h.toast(), Some("已退出全屏播放"));
     let texts = h.frame();
     assert!(has_text(&texts, "接下来播放"));
     assert!(has_text(&texts, "本地来源"));
 
-    // 点击沉浸按钮进入，再次点击退出（沉浸布局中单列居中，按钮位于约 (1180, 846)）
-    h.click(Pos2::new(1092.0, 781.0));
+    // 点击全屏按钮进入，再次点击退出（全屏布局中控制条贴底，按钮位于右下角约 (1396, 866)）
+    h.click(Pos2::new(1092.0, 856.0));
     assert!(h.state.immersive);
-    assert_eq!(h.toast(), Some("已进入沉浸模式"));
-    let immersive_button = Pos2::new(1180.0, 846.0);
+    assert_eq!(h.toast(), Some("已进入全屏播放"));
+    let immersive_button = Pos2::new(1396.0, 866.0);
     h.click(immersive_button);
     assert!(!h.state.immersive);
-    assert_eq!(h.toast(), Some("已退出沉浸模式"));
+    assert_eq!(h.toast(), Some("已退出全屏播放"));
 }
 
 #[test]
@@ -541,10 +541,10 @@ fn keyboard_shortcuts_cover_volume_mute_subtitle_immersive() {
 
     h.key(Key::F);
     assert!(h.state.immersive);
-    assert_eq!(h.toast(), Some("已进入沉浸模式"));
+    assert_eq!(h.toast(), Some("已进入全屏播放"));
     h.key(Key::Escape);
     assert!(!h.state.immersive);
-    assert_eq!(h.toast(), Some("已退出沉浸模式"));
+    assert_eq!(h.toast(), Some("已退出全屏播放"));
 
     h.key(Key::Space);
     assert!(h.state.playing);
@@ -556,19 +556,21 @@ fn immersive_and_min_size_layout_stay_usable() {
     let mut h = Harness::new();
     h.state.immersive = true;
     let texts = h.frame();
-    assert!(has_text(&texts, "雾港"));
-    assert!(has_text(&texts, "MIST HARBOR"));
+    // 全屏播放隐藏片名区与左右栏，只保留画面叠层（字幕、状态角标、底部控制条）。
+    assert!(!has_text(&texts, "雾港"), "全屏布局应隐藏片名区");
+    assert!(!has_text(&texts, "MIST HARBOR"));
     assert!(has_text(&texts, "别回头，灯还亮着。"));
     assert!(has_text(&texts, "1.0×"));
+    assert!(has_text(&texts, "已暂停"));
     assert!(!has_text(&texts, "声音与字幕"));
     assert!(!has_text(&texts, "接下来播放"));
     assert!(!has_text(&texts, "本地来源"));
 
-    // 最小窗口 960×640 的沉浸布局不应 panic，主内容与控件仍在
+    // 最小窗口 960×640 的全屏布局不应 panic，画面叠层与控制条仍在
     let mut small = Harness::with_size(960.0, 640.0);
     small.state.immersive = true;
     let texts = small.frame();
-    assert!(has_text(&texts, "雾港"));
+    assert!(!has_text(&texts, "雾港"));
     assert!(has_text(&texts, "1.0×"));
     assert!(has_text(&texts, "已暂停"));
     assert!(!has_text(&texts, "接下来播放"));
@@ -585,7 +587,7 @@ fn rail_import_and_transport_emit_toasts() {
     );
 
     // 下一部按钮：切换影片 Toast
-    h.click(Pos2::new(793.0, 781.0));
+    h.click(Pos2::new(793.0, 856.0));
     assert_eq!(h.state.current, 1);
     assert_eq!(h.toast(), Some("已切换至《夜航》"));
 }

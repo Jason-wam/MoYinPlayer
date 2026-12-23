@@ -5,43 +5,75 @@ use eframe::egui::{
 };
 
 use crate::icons::Icon;
+use crate::model::danmaku::DanmakuKind;
 use crate::model::film::{self, format_clock};
 use crate::model::library::LibraryCategory;
 use crate::model::playback::{PlaybackAction, PlaybackState, Popover, SettingKey, TrackKind};
 use crate::theme;
 use crate::ui::draw::{self, HAlign, View};
 
-const TITLE_LINE: f32 = 49.0;
-
 /// 片名区度量：(中文字号, 英文字号, 标题行高)。
 /// 已收紧字号，避免长剧集标题挤压右侧收藏 / 书签按钮或溢出窗口。
 fn title_metrics(narrow: bool, compact: bool) -> (f32, f32, f32) {
     if narrow {
-        (32.0, 15.0, 32.0 * 0.98)
+        (28.0, 13.5, 28.0 * 0.98)
     } else if compact {
-        (35.0, 16.0, 35.0 * 0.98)
+        (31.0, 14.5, 31.0 * 0.98)
     } else {
-        (39.0, 17.0, TITLE_LINE - 7.0)
+        (34.0, 15.5, 34.0 * 0.98)
     }
 }
 
+const COLLECTION_BAR_TOTAL: f32 = 104.0;
+const COLLECTION_CARD_W: f32 = 188.0;
+const COLLECTION_CARD_H: f32 = 54.0;
+const COLLECTION_CARD_GAP: f32 = 8.0;
+
+/// 全屏播放底部控制层：时间轴与控制条叠在画面上，字幕和弹幕避开这块区域。
+const FULLSCREEN_CHROME_SIDE: f32 = 26.0;
+const FULLSCREEN_CHROME_BOTTOM: f32 = 16.0;
+const FULLSCREEN_TIMELINE_H: f32 = 79.5;
+const FULLSCREEN_CONTROLS_H: f32 = 53.0;
+const FULLSCREEN_SUBTITLE_LIFT: f32 = 138.0;
+const FULLSCREEN_DANMAKU_BOTTOM_INSET: f32 = 126.0;
+
+fn collection_bar_enabled(state: &PlaybackState, narrow: bool) -> bool {
+    !narrow
+        && !state.immersive
+        && state
+            .collection
+            .as_ref()
+            .is_some_and(|collection| collection.films.len() > 1)
+}
+
 pub fn draw(v: &mut View, rect: Rect) {
+    if v.state.immersive {
+        draw_fullscreen(v, rect);
+        return;
+    }
     // 浮层打开时，把它覆盖的区域标记为屏蔽区：下层控件不响应点击，避免点穿。
     // （Overlay 打开时整屏已被调用方标记为屏蔽区，这里不覆盖它。）
+    let fill_height = !v.narrow && !v.state.immersive;
     if v.blocked_rect.is_none() {
         if let Some(popover) = v.state.popover {
             v.blocked_rect = Some(popover_rect(
                 popover,
                 rect,
-                timeline_bottom_estimate(rect, v.compact, v.narrow),
+                timeline_bottom_estimate(rect, v.compact, v.narrow, fill_height),
                 v.compact,
                 v.state,
             ));
         }
     }
     draw_topbar(v, rect);
-    let frame_rect = draw_frame(v, rect);
-    let head_bottom = draw_film_head(v, rect, frame_rect);
+    let has_collection = collection_bar_enabled(v.state, v.narrow);
+    let frame_rect = draw_frame(v, rect, fill_height, has_collection);
+    let mut head_frame = frame_rect;
+    if has_collection {
+        let bar_bottom = draw_collection_bar(v, rect, frame_rect);
+        head_frame = Rect::from_min_max(frame_rect.min, Pos2::new(frame_rect.max.x, bar_bottom));
+    }
+    let head_bottom = draw_film_head(v, rect, head_frame);
     let meta_bottom = draw_meta(v, rect, head_bottom);
     let timeline_bottom = draw_timeline(v, rect, meta_bottom);
     if v.narrow {
@@ -49,6 +81,80 @@ pub fn draw(v: &mut View, rect: Rect) {
     } else {
         draw_controls(v, rect, timeline_bottom);
     }
+}
+
+/// 全屏播放：画面铺满整个视口（按源宽高比 contain，余下留黑边），
+/// 保留时间轴与底部控制条作为底部半透明叠层。
+fn draw_fullscreen(v: &mut View, rect: Rect) {
+    let chrome = Rect::from_min_max(
+        Pos2::new(rect.left() + FULLSCREEN_CHROME_SIDE, rect.top()),
+        Pos2::new(rect.right() - FULLSCREEN_CHROME_SIDE, rect.bottom()),
+    );
+    let timeline_bottom = rect.bottom() - FULLSCREEN_CHROME_BOTTOM - FULLSCREEN_CONTROLS_H;
+    let meta_bottom = timeline_bottom - FULLSCREEN_TIMELINE_H;
+    if v.blocked_rect.is_none() {
+        if let Some(popover) = v.state.popover {
+            v.blocked_rect = Some(popover_rect(
+                popover,
+                chrome,
+                timeline_bottom,
+                v.compact,
+                v.state,
+            ));
+        }
+    }
+    draw_frame(v, rect, false, false);
+    let grad_top = (meta_bottom - 12.0).max(rect.top());
+    {
+        let p = v.painter();
+        draw::v_gradient(
+            &p,
+            Rect::from_min_max(Pos2::new(rect.left(), grad_top), rect.max),
+            theme::rgba(5, 9, 13, 0),
+            theme::rgba(5, 9, 13, 214),
+        );
+    }
+    let tb = draw_timeline(v, chrome, meta_bottom);
+    draw_controls(v, chrome, tb);
+}
+
+/// 顶栏下方的放映框：主界面桌面布局用 `weight(1)` 语义铺满剩余高度，使底栏贴住窗口底边；
+/// 窄屏单栏保持 16:9 画面框；全屏播放由 [`draw_fullscreen`] 处理。
+fn stage_frame_rect(
+    rect: Rect,
+    compact: bool,
+    narrow: bool,
+    fill_height: bool,
+    has_collection: bool,
+) -> Rect {
+    let frame_w = rect.width();
+    let frame_top = rect.top() + 40.0 + 12.0;
+    if !fill_height || narrow {
+        return Rect::from_min_size(
+            Pos2::new(rect.left(), frame_top),
+            Vec2::new(frame_w, frame_w * 9.0 / 16.0),
+        );
+    }
+    // 放映框下方固定内容：间距 15 + 片名区（kicker 16.5 + 7 + 标题行）+ 元信息 27
+    // + 时间轴 79.5 + 控制条 61。
+    let (_, _, title_line) = title_metrics(false, compact);
+    let below_frame = 15.0
+        + 16.5
+        + 7.0
+        + title_line
+        + 27.0
+        + 79.5
+        + 61.0
+        + if has_collection {
+            COLLECTION_BAR_TOTAL
+        } else {
+            0.0
+        };
+    let frame_bottom = (rect.bottom() - below_frame).max(frame_top + 160.0);
+    Rect::from_min_max(
+        Pos2::new(rect.left(), frame_top),
+        Pos2::new(rect.right(), frame_bottom),
+    )
 }
 
 /// 单栏折叠布局（≤1080）中栏的自然高度（含顶部栏、放映框、片名、元信息、时间轴与三行控制条）。
@@ -62,9 +168,45 @@ pub fn narrow_height(width: f32) -> f32 {
     timeline_bottom + 6.0 + 4.0 + 36.0 + 8.0 + 52.0 + 8.0 + 36.0
 }
 
+fn share_host_share(path: &str) -> &str {
+    let rest = path.strip_prefix("smb://").unwrap_or(path);
+    let mut parts = rest.split('/');
+    let host = parts.next().unwrap_or_default();
+    let share = parts.next().unwrap_or_default();
+    if host.is_empty() {
+        ""
+    } else if share.is_empty() {
+        host
+    } else if path.starts_with("smb://") {
+        // 只用于比较：返回最后一段（共享名）即可避免把共享名当成文件夹。
+        share
+    } else {
+        host
+    }
+}
+
 fn topbar_crumbs(film: &crate::model::film::Film) -> Vec<(String, bool)> {
     let mut parts = vec![("片库".to_owned(), false)];
-    if !film::active_source().is_local() {
+    let source = film::active_source();
+    if source == crate::model::plugin::SourceId::Smb {
+        if let Some(share) = film.genre.strip_prefix("SMB · ") {
+            let share = share.trim();
+            if !share.is_empty() {
+                parts.push((share.to_owned(), false));
+            }
+        }
+        let shown = crate::model::smb::display_path(film.path);
+        let parent = shown
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .and_then(|(prefix, _)| prefix.rsplit('/').next())
+            .filter(|name| !name.is_empty() && *name != share_host_share(&shown));
+        if let Some(folder) = parent {
+            if !folder.contains(':') && !folder.starts_with("smb") {
+                parts.push((folder.to_owned(), false));
+            }
+        }
+    } else if !source.is_local() {
         if let Some(names) = crate::model::jellyfin::film_path_names(film.id) {
             let last = names.len().saturating_sub(1);
             for (i, name) in names.into_iter().enumerate() {
@@ -99,7 +241,7 @@ fn draw_topbar(v: &mut View, rect: Rect) {
     // 右侧来源徽章先占位，搜索框保留最小宽度，剩余空间才分给路径面包屑。
     const SEARCH_MIN_W: f32 = 240.0;
     const SEARCH_MAX_W: f32 = 360.0;
-    const SEARCH_GAP: f32 = 12.0;
+    const SEARCH_GAP: f32 = 24.0;
     const CHIP_GAP: f32 = 14.0;
     let source = film::active_source();
     let chip_label = if source.is_local() {
@@ -322,30 +464,47 @@ fn draw_topbar(v: &mut View, rect: Rect) {
     );
 }
 
-fn draw_frame(v: &mut View, rect: Rect) -> Rect {
-    let frame_w = rect.width();
-    let frame_h = frame_w * 9.0 / 16.0;
-    let frame_rect = Rect::from_min_size(
-        Pos2::new(rect.left(), rect.top() + 40.0 + 12.0),
-        Vec2::new(frame_w, frame_h),
-    );
+fn draw_frame(v: &mut View, rect: Rect, fill_height: bool, has_collection: bool) -> Rect {
+    let fullscreen = v.state.immersive;
+    let frame_rect = if fullscreen {
+        rect
+    } else {
+        stage_frame_rect(rect, v.compact, v.narrow, fill_height, has_collection)
+    };
 
     let p = v.painter();
-    // 大范围阴影：30px 80px -32px
-    draw::panel_shadow(&p, frame_rect, 16, 10.0, 1.35);
+    // 大范围阴影：30px 80px -32px（全屏没有外框，避免在边缘出现阴影）
+    if !fullscreen {
+        draw::panel_shadow(&p, frame_rect, 16, 10.0, 1.35);
+    }
     let (hover, clicked) = v.click("stage-frame", frame_rect);
 
     let film = v.state.film();
-    let tex = v
-        .assets
-        .live_id()
-        .unwrap_or_else(|| v.assets.film_for(film));
-    draw::image(v.ui, tex, frame_rect, theme::RADIUS_FRAME);
+    let (tex, tex_size) = if let Some(size) = v.assets.live_size() {
+        (
+            v.assets
+                .live_id()
+                .unwrap_or_else(|| v.assets.film_for(film)),
+            size,
+        )
+    } else {
+        (v.assets.film_for(film), Vec2::new(16.0, 9.0))
+    };
+    let frame_radius = if fullscreen { 0 } else { theme::RADIUS_FRAME };
+    if fullscreen {
+        // 全屏保留完整画面：按源比例 contain，宽高比不一致时两侧 / 上下留黑边，不裁掉内容。
+        let p = v.painter();
+        p.rect_filled(frame_rect, 0.0, Color32::from_rgb(0, 0, 0));
+        draw::image_contain(v.ui, tex, tex_size, frame_rect, 0);
+    } else {
+        // 放映框垂直方向铺满后宽高比会变化，按 cover 裁切保持画面不变形。
+        draw::image_cover(v.ui, tex, tex_size, frame_rect, frame_radius);
+    }
 
     let p = v.painter();
     let h = frame_rect.height();
     let w = frame_rect.width();
-    let radius = theme::RADIUS_FRAME as f32;
+    let radius = frame_radius as f32;
 
     // 顶部/底部渐变压暗：按圆角轮廓裁切，圆角外侧不能出现方块暗角。
     let top_h = h * 0.24;
@@ -383,23 +542,25 @@ fn draw_frame(v: &mut View, rect: Rect) -> Rect {
         theme::rgba(5, 9, 13, 0),
     );
 
-    // 边框
-    p.rect_stroke(
-        frame_rect,
-        CornerRadius::same(theme::RADIUS_FRAME),
-        Stroke::new(
-            1.0,
-            draw::mix(
-                theme::rgba(235, 244, 240, 36),
-                theme::rgba(235, 244, 240, 56),
-                hover,
+    // 边框（全屏画面直接贴边，不画外框）
+    if !fullscreen {
+        p.rect_stroke(
+            frame_rect,
+            CornerRadius::same(theme::RADIUS_FRAME),
+            Stroke::new(
+                1.0,
+                draw::mix(
+                    theme::rgba(235, 244, 240, 36),
+                    theme::rgba(235, 244, 240, 56),
+                    hover,
+                ),
             ),
-        ),
-        StrokeKind::Inside,
-    );
+            StrokeKind::Inside,
+        );
+    }
 
-    // 播放器上方状态/画质标签：播放时隐藏，避免遮挡画面；暂停时显示状态与规格。
-    let (state_badge_rect, res_rect, audio_rect) = if v.state.playing {
+    // 播放器上方状态/画质标签：播放或加载时隐藏，避免遮挡画面；暂停时显示状态与规格。
+    let (state_badge_rect, res_rect, audio_rect) = if v.state.playing || v.state.video_loading {
         (Rect::NOTHING, Rect::NOTHING, Rect::NOTHING)
     } else {
         let badge_y = frame_rect.top() + 15.0;
@@ -421,6 +582,23 @@ fn draw_frame(v: &mut View, rect: Rect) -> Rect {
         (state_badge_rect, res_rect, audio_rect)
     };
 
+    // Bilibili 弹幕：叠加在画面之上、底部字幕之下；暂停 / 拖动 / 倍速都由 position 同步。
+    if !v.state.video_loading && v.state.danmaku.ready_for(film.id) {
+        let danmaku_rect = if fullscreen {
+            Rect::from_min_max(
+                frame_rect.min,
+                Pos2::new(
+                    frame_rect.max.x,
+                    (frame_rect.bottom() - FULLSCREEN_DANMAKU_BOTTOM_INSET)
+                        .max(frame_rect.top() + 80.0),
+                ),
+            )
+        } else {
+            frame_rect
+        };
+        crate::ui::danmaku::draw(&p, danmaku_rect, v.state.position, &v.state.danmaku);
+    }
+
     // 底部字幕：开关带 0.25s 淡入淡出（对应参考稿 .subtitle 过渡）
     let sub_vis = v.ui.ctx().animate_bool_with_time(
         Id::unique(("shutter", "stage-subtitle-vis")),
@@ -440,17 +618,22 @@ fn draw_frame(v: &mut View, rect: Rect) -> Rect {
     } else {
         Some(film.sub.to_owned())
     };
-    if sub_vis > 0.001 {
+    if sub_vis > 0.001 && !v.state.video_loading {
         if let Some(sub_text) = sub_text {
             let fade = |alpha: f32| (alpha * sub_vis).round().clamp(0.0, 255.0) as u8;
             let sub_color = theme::rgba(0xF3, 0xF4, 0xEE, fade(255.0));
             let sub_g = draw::layout(&p, &sub_text, theme::regular(16.0), sub_color, 0.0);
             let sub_w = sub_g.size().x + 26.0;
             let sub_h = 30.72;
+            let sub_bottom = if fullscreen {
+                frame_rect.bottom() - FULLSCREEN_SUBTITLE_LIFT
+            } else {
+                frame_rect.bottom()
+            };
             let sub_rect = Rect::from_min_size(
                 Pos2::new(
                     frame_rect.center().x - sub_w * 0.5,
-                    frame_rect.bottom() - 17.0 - sub_h,
+                    sub_bottom - 17.0 - sub_h,
                 ),
                 Vec2::new(sub_w, sub_h),
             );
@@ -468,6 +651,11 @@ fn draw_frame(v: &mut View, rect: Rect) -> Rect {
         }
     }
 
+    // 真实视频打开 / 解析直链 / 缓冲等待画面时，在画面中央显示 loading。
+    if v.state.video_loading {
+        draw_video_loading(&p, frame_rect, v.now, frame_radius);
+    }
+
     // 点击放映画面切换播放/暂停；点中角标不触发（对应参考稿 .badge 排除）
     if clicked {
         let click_pos = v.ui.input(|input| input.pointer.interact_pos());
@@ -482,6 +670,259 @@ fn draw_frame(v: &mut View, rect: Rect) -> Rect {
     }
 
     frame_rect
+}
+
+/// 播放器下方的横向合集栏：展示当前 Bilibili 合集全部选集，支持点击切换与滚轮横向滚动。
+fn draw_collection_bar(v: &mut View, rect: Rect, frame_rect: Rect) -> f32 {
+    let Some(collection) = v.state.collection.clone() else {
+        return frame_rect.bottom();
+    };
+    let films = collection.films;
+    if films.len() < 2 {
+        return frame_rect.bottom();
+    }
+    let top = frame_rect.bottom() + 12.0;
+    let x = rect.left() + 4.0;
+    let w = (rect.width() - 8.0).max(0.0);
+    let header_h = 18.0;
+    let card_top = top + header_h + 6.0;
+    let strip_rect = Rect::from_min_size(Pos2::new(x, card_top), Vec2::new(w, COLLECTION_CARD_H));
+    let total_w = films.len() as f32 * COLLECTION_CARD_W
+        + films.len().saturating_sub(1) as f32 * COLLECTION_CARD_GAP;
+    let max_scroll = (total_w - w).max(0.0);
+    let mut scroll = v.state.collection_scroll.clamp(0.0, max_scroll);
+    let header_rect = Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + w, top + header_h));
+
+    if max_scroll > 0.0
+        && v.ui.rect_contains_pointer(Rect::from_min_max(
+            header_rect.min,
+            Pos2::new(strip_rect.max.x, strip_rect.max.y),
+        ))
+    {
+        let wheel = v.ui.input(|input| input.smooth_scroll_delta.y);
+        if wheel.abs() > 0.01 {
+            let target = (scroll - wheel).clamp(0.0, max_scroll);
+            if (target - v.state.collection_scroll).abs() > 0.01 {
+                v.push(PlaybackAction::SetCollectionScroll(target));
+            }
+            scroll = target;
+        }
+    }
+
+    // 标题行：合集名 + 集数；右侧提供上一屏 / 下一屏按钮。
+    {
+        let p = v.painter();
+        let arrow_w = 24.0;
+        let text_w = (w - arrow_w * 2.0 - 12.0).max(80.0);
+        let label = format!("合集 · {} · {} 集", collection.title, films.len());
+        let g = draw::layout_elided(&p, &label, theme::medium(12.0), theme::INK_2, 0.2, text_w);
+        draw::galley_in(
+            &p,
+            Rect::from_min_size(Pos2::new(x, top), Vec2::new(text_w, header_h)),
+            g,
+            theme::INK_2,
+            HAlign::Left,
+        );
+    }
+    if max_scroll > 0.0 {
+        let arrow_w = 24.0;
+        let prev_rect = Rect::from_min_size(
+            Pos2::new(x + w - arrow_w * 2.0 - 4.0, top),
+            Vec2::new(arrow_w, header_h),
+        );
+        let next_rect = Rect::from_min_size(
+            Pos2::new(x + w - arrow_w, top),
+            Vec2::new(arrow_w, header_h),
+        );
+        for (key, label, delta) in [
+            ("collection-prev", "‹", -COLLECTION_CARD_W * 2.0),
+            ("collection-next", "›", COLLECTION_CARD_W * 2.0),
+        ] {
+            let target = if key == "collection-prev" {
+                prev_rect
+            } else {
+                next_rect
+            };
+            let enabled = if delta < 0.0 {
+                scroll > 0.5
+            } else {
+                scroll < max_scroll - 0.5
+            };
+            let (response, hover) = v.interact(key, target, Sense::click());
+            if enabled
+                && response.clicked()
+                && !response
+                    .interact_pointer_pos()
+                    .is_some_and(|pos| v.blocked_contains(pos))
+            {
+                v.push(PlaybackAction::SetCollectionScroll(
+                    (scroll + delta).clamp(0.0, max_scroll),
+                ));
+            }
+            let color = if !enabled {
+                theme::INK_4
+            } else if hover > 0.5 {
+                theme::ACCENT_2
+            } else {
+                theme::INK_2
+            };
+            let p = v.painter();
+            draw::galley_in(
+                &p,
+                target,
+                draw::layout(&p, label, theme::medium(17.0), color, 0.0),
+                color,
+                HAlign::Center,
+            );
+        }
+    }
+
+    let old_clip = v.ui.clip_rect();
+    v.ui.set_clip_rect(old_clip.intersect(strip_rect));
+    let active_id = v.state.film().id;
+    for (index, film) in films.iter().enumerate() {
+        let left = x + index as f32 * (COLLECTION_CARD_W + COLLECTION_CARD_GAP) - scroll;
+        let card = Rect::from_min_size(
+            Pos2::new(left, card_top),
+            Vec2::new(COLLECTION_CARD_W, COLLECTION_CARD_H),
+        );
+        if card.right() <= strip_rect.left() || card.left() >= strip_rect.right() {
+            continue;
+        }
+        let hit_rect = card.intersect(strip_rect);
+        let active = film.id == active_id;
+        let (response, hover) = v.interact(("collection-card", film.id), hit_rect, Sense::click());
+        let blocked = response
+            .interact_pointer_pos()
+            .is_some_and(|pos| v.blocked_contains(pos));
+        if response.clicked() && !blocked && !active {
+            v.push(PlaybackAction::PlayCollectionFilm(film.id.to_owned()));
+        }
+        {
+            let p = v.painter();
+            let bg = if active {
+                theme::accent_soft()
+            } else if hover > 0.5 {
+                theme::white_alpha(16)
+            } else {
+                theme::PANEL_2
+            };
+            p.rect_filled(card, CornerRadius::same(7), bg);
+            p.rect_stroke(
+                card,
+                CornerRadius::same(7),
+                Stroke::new(
+                    1.0,
+                    if active {
+                        theme::accent_line()
+                    } else {
+                        theme::line()
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        let cover_rect = Rect::from_min_size(
+            Pos2::new(card.left() + 1.0, card.top() + 1.0),
+            Vec2::new(92.0, COLLECTION_CARD_H - 2.0),
+        );
+        draw::image(v.ui, v.assets.film_for(film), cover_rect, 6);
+        {
+            let p = v.painter();
+            let text_x = cover_rect.right() + 8.0;
+            let text_w = (card.right() - 8.0 - text_x).max(20.0);
+            let title_color = if active { theme::ACCENT_2 } else { theme::INK };
+            let title_g =
+                draw::layout_elided(&p, film.cn, theme::medium(12.0), title_color, 0.0, text_w);
+            draw::galley_in(
+                &p,
+                Rect::from_min_size(
+                    Pos2::new(text_x, card.top() + 10.0),
+                    Vec2::new(text_w, 18.0),
+                ),
+                title_g,
+                title_color,
+                HAlign::Left,
+            );
+            let sub = format!("{:02} · {}", index + 1, format_clock(film.duration));
+            let sub_g = draw::layout_elided(&p, &sub, theme::mono(10.0), theme::INK_3, 0.2, text_w);
+            draw::galley_in(
+                &p,
+                Rect::from_min_size(
+                    Pos2::new(text_x, card.top() + 30.0),
+                    Vec2::new(text_w, 16.0),
+                ),
+                sub_g,
+                theme::INK_3,
+                HAlign::Left,
+            );
+        }
+    }
+    v.ui.set_clip_rect(old_clip);
+    card_top + COLLECTION_CARD_H + 10.0
+}
+
+/// 视频加载遮罩：居中毛玻璃卡片 + 旋转环 + 中英文提示。
+fn draw_video_loading(p: &Painter, frame_rect: Rect, now: f64, radius: u8) {
+    p.rect_filled(
+        frame_rect,
+        CornerRadius::same(radius),
+        theme::rgba(5, 9, 13, 112),
+    );
+    let card_w = 178.0_f32.min((frame_rect.width() - 24.0).max(112.0));
+    let card_h = 92.0_f32.min((frame_rect.height() - 16.0).max(64.0));
+    let card = Rect::from_center_size(frame_rect.center(), Vec2::new(card_w, card_h));
+    draw::panel(
+        p,
+        card,
+        14,
+        theme::rgba(8, 13, 18, 224),
+        theme::rgba(240, 243, 238, 32),
+    );
+    let compact = card_h < 84.0;
+    let spinner_center = Pos2::new(
+        card.center().x,
+        card.top() + if compact { 22.0 } else { 27.0 },
+    );
+    let radius = if compact { 11.0 } else { 14.0 };
+    let phase = (now * 1.05).rem_euclid(1.0) as f32;
+    draw::spinner(
+        p,
+        spinner_center,
+        radius,
+        2.4,
+        phase,
+        theme::rgba(240, 243, 238, 36),
+        theme::ACCENT,
+    );
+    let title = draw::layout(p, "正在加载视频…", theme::medium(13.0), theme::INK, 0.2);
+    let title_h = title.size().y;
+    let title_top = spinner_center.y + radius + if compact { 5.0 } else { 7.0 };
+    draw::galley_in(
+        p,
+        Rect::from_min_size(
+            Pos2::new(card.left(), title_top),
+            Vec2::new(card.width(), title_h),
+        ),
+        title,
+        theme::INK,
+        HAlign::Center,
+    );
+    if !compact {
+        let sub_y = title_top + title_h + 2.0;
+        let sub = draw::layout(p, "LOADING VIDEO", theme::mono(8.5), theme::INK_3, 1.5);
+        let sub_h = sub.size().y;
+        draw::galley_in(
+            p,
+            Rect::from_min_size(
+                Pos2::new(card.left(), sub_y),
+                Vec2::new(card.width(), sub_h),
+            ),
+            sub,
+            theme::INK_3,
+            HAlign::Center,
+        );
+    }
 }
 
 /// 计算徽章宽度并（当 x>=0 时）绘制。返回宽度。
@@ -963,38 +1404,53 @@ fn draw_controls_narrow(v: &mut View, rect: Rect, timeline_bottom: f32) {
     draw_tools(v, rect, timeline_bottom, center_x + total * 0.5, tools_cy);
 }
 
-/// 工具组总宽（字幕、音轨、倍速、设置、沉浸五个按钮 + 间距）。
+/// 是否提供弹幕控制：Bilibili 来源始终显示；本地来源仅在已加载外挂弹幕时显示。
+fn danmaku_available(state: &PlaybackState) -> bool {
+    film::active_source() == crate::model::plugin::SourceId::Bilibili
+        || (state.danmaku.film_id.as_deref() == Some(state.film().id)
+            && !state.danmaku.items.is_empty())
+}
+
+/// 工具组总宽（可选弹幕、字幕、音轨、倍速、设置、沉浸按钮 + 间距）。
 fn tools_total_width(v: &mut View) -> f32 {
     let p = v.painter();
     let rate_text = v.state.rate_label();
-    tools_metrics(&p, v.compact, &rate_text).3
+    let show_danmaku = danmaku_available(v.state);
+    tools_metrics(&p, v.compact, &rate_text, show_danmaku).4
 }
 
-fn tools_metrics(p: &Painter, compact: bool, rate_text: &str) -> (f32, f32, f32, f32) {
+fn tools_metrics(
+    p: &Painter,
+    compact: bool,
+    rate_text: &str,
+    show_danmaku: bool,
+) -> (f32, f32, f32, f32, f32) {
     let pad = if compact { 7.0 } else { 9.0 };
-    let sub_label_w = if compact {
-        0.0
-    } else {
-        draw::layout(p, "字幕", theme::regular(12.0), theme::INK_2, 0.0)
-            .size()
-            .x
+    let label_w = |text: &str| -> f32 {
+        if compact {
+            0.0
+        } else {
+            draw::layout(p, text, theme::regular(12.0), theme::INK_2, 0.0)
+                .size()
+                .x
+        }
     };
-    let audio_label_w = if compact {
-        0.0
+    let gap = if compact { 0.0 } else { 6.0 };
+    let sub_w = pad + 16.0 + gap + label_w("字幕") + pad;
+    let audio_w = pad + 16.0 + gap + label_w("音轨") + pad;
+    let danmaku_w = if show_danmaku {
+        pad + 16.0 + gap + label_w("弹幕") + pad
     } else {
-        draw::layout(p, "音轨", theme::regular(12.0), theme::INK_2, 0.0)
-            .size()
-            .x
+        0.0
     };
-    let sub_gap = if compact { 0.0 } else { 6.0 };
-    let audio_gap = if compact { 0.0 } else { 6.0 };
-    let sub_w = pad + 16.0 + sub_gap + sub_label_w + pad;
-    let audio_w = pad + 16.0 + audio_gap + audio_label_w + pad;
     let rate_g = draw::layout(p, rate_text, theme::regular(12.0), theme::INK_2, 0.0);
     let rate_w = 9.0 + rate_g.size().x + 9.0;
-    let items_w = [sub_w, audio_w, rate_w, 36.0, 36.0];
+    let mut items_w = vec![sub_w, audio_w, rate_w, 36.0, 36.0];
+    if show_danmaku {
+        items_w.insert(0, danmaku_w);
+    }
     let total: f32 = items_w.iter().sum::<f32>() + 2.0 * (items_w.len() - 1) as f32;
-    (sub_w, audio_w, rate_w, total)
+    (danmaku_w, sub_w, audio_w, rate_w, total)
 }
 
 fn draw_volume(v: &mut View, x: f32, cy: f32) {
@@ -1154,8 +1610,72 @@ fn draw_tools(v: &mut View, rect: Rect, timeline_bottom: f32, right: f32, cy: f3
     let p0 = v.painter();
     let rate_text = v.state.rate_label();
     let pad = if compact { 7.0 } else { 9.0 };
-    let (sub_w, audio_w, rate_w, total) = tools_metrics(&p0, compact, &rate_text);
+    let show_danmaku = danmaku_available(v.state);
+    let (danmaku_w, sub_w, audio_w, rate_w, total) =
+        tools_metrics(&p0, compact, &rate_text, show_danmaku);
     let mut x = right - total;
+
+    // 弹幕开关（Bilibili 或已加载外挂弹幕的本地影片显示，不改变普通本地 / Jellyfin 布局）
+    if show_danmaku {
+        let rect = Rect::from_center_size(
+            Pos2::new(x + danmaku_w * 0.5, cy),
+            Vec2::new(danmaku_w, 34.0),
+        );
+        let (hover, clicked) = v.click("ctl-danmaku", rect);
+        if clicked {
+            v.push(PlaybackAction::ToggleDanmaku);
+        }
+        let p = v.painter();
+        let pressed = v.state.danmaku.enabled;
+        let fill = if pressed {
+            theme::accent_soft()
+        } else if hover > 0.0 {
+            theme::ink_alpha((15.0 * hover) as u8)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let fg = if pressed {
+            theme::ACCENT
+        } else {
+            draw::mix(theme::INK_2, theme::INK, hover)
+        };
+        draw::pill_bg(
+            &p,
+            rect,
+            6,
+            fill,
+            if hover > 0.0 && !pressed {
+                theme::with_alpha(theme::line(), (26.0 * hover) as u8)
+            } else {
+                Color32::TRANSPARENT
+            },
+        );
+        draw::icon_in(
+            &p,
+            v.assets,
+            Icon::TextAa,
+            Rect::from_min_size(
+                Pos2::new(rect.left() + pad, rect.center().y - 8.0),
+                Vec2::splat(16.0),
+            ),
+            16.0,
+            fg,
+        );
+        if !compact {
+            let g = draw::layout(&p, "弹幕", theme::regular(12.0), fg, 0.0);
+            draw::galley_in(
+                &p,
+                Rect::from_min_max(
+                    Pos2::new(rect.left() + pad + 16.0 + 6.0, rect.top()),
+                    rect.max,
+                ),
+                g,
+                fg,
+                HAlign::Left,
+            );
+        }
+        x += danmaku_w + 2.0;
+    }
 
     // 字幕
     let sub_rect = Rect::from_center_size(Pos2::new(x + sub_w * 0.5, cy), Vec2::new(sub_w, 34.0));
@@ -1369,6 +1889,27 @@ const POP_SWITCH_H: f32 = 42.0;
 const AUDIO_POP_W: f32 = 272.0;
 const SETTINGS_POP_W: f32 = 282.0;
 const SETTINGS_POP_H: f32 = POP_PAD * 2.0 + POP_HEAD_H + POP_SWITCH_H * 4.0;
+const DANMAKU_SECTION_HEAD_H: f32 = 28.0;
+const DANMAKU_OPACITY_H: f32 = 50.0;
+const DANMAKU_FONT_H: f32 = 42.0;
+const DANMAKU_SUBHEAD_H: f32 = 23.0;
+const DANMAKU_TOGGLE_H: f32 = 38.0;
+
+fn danmaku_section_height() -> f32 {
+    DANMAKU_SECTION_HEAD_H
+        + DANMAKU_OPACITY_H
+        + DANMAKU_FONT_H
+        + DANMAKU_SUBHEAD_H
+        + DANMAKU_TOGGLE_H * DanmakuKind::ALL.len() as f32
+}
+
+fn settings_pop_height(state: &PlaybackState) -> f32 {
+    if danmaku_available(state) {
+        SETTINGS_POP_H + danmaku_section_height()
+    } else {
+        SETTINGS_POP_H
+    }
+}
 
 /// 音轨/字幕浮层高度随当前影片实际可选项数量变化（演示片库固定 2 + 2 行）。
 pub(crate) fn audio_pop_height(state: &PlaybackState) -> f32 {
@@ -1391,7 +1932,7 @@ fn popover_rect(
 ) -> Rect {
     let size = match popover {
         Popover::Audio => Vec2::new(AUDIO_POP_W, audio_pop_height(state)),
-        Popover::Settings => Vec2::new(SETTINGS_POP_W, SETTINGS_POP_H),
+        Popover::Settings => Vec2::new(SETTINGS_POP_W, settings_pop_height(state)),
     };
     // 参考稿：bottom = controls 顶边上方 12px（controls 距时间轴 6px）。
     let bottom = timeline_bottom + 6.0 - 12.0;
@@ -1407,9 +1948,9 @@ fn popover_rect(
 }
 
 /// 按当前中栏布局推算时间轴底部 y（用于在绘制前确定浮层屏蔽区）。
-fn timeline_bottom_estimate(rect: Rect, compact: bool, narrow: bool) -> f32 {
+fn timeline_bottom_estimate(rect: Rect, compact: bool, narrow: bool, fill_height: bool) -> f32 {
     let (_, _, title_line) = title_metrics(narrow, compact);
-    let frame_bottom = rect.top() + 40.0 + 12.0 + rect.width() * 9.0 / 16.0;
+    let frame_bottom = stage_frame_rect(rect, compact, narrow, fill_height, false).bottom();
     let head_bottom = frame_bottom + 15.0 + 16.5 + 7.0 + title_line;
     let meta_bottom = head_bottom + 9.0 - 1.5 + 18.0 + 1.5;
     meta_bottom + 13.0 + 17.25 + 3.0 + 28.0 + 1.0 + 17.25
@@ -1596,5 +2137,201 @@ fn draw_settings_popover(v: &mut View, rect: Rect) {
         );
         p.circle_filled(knob, 8.0, draw::mix(theme::INK_2, theme::ACCENT, toggle_t));
         y += POP_SWITCH_H;
+    }
+
+    if danmaku_available(v.state) {
+        draw_danmaku_settings(v, x, w, y);
+    }
+}
+
+/// 播放设置浮层底部的「弹幕显示」分区：透明度滑块、字号档位与按类型屏蔽。
+fn draw_danmaku_settings(v: &mut View, x: f32, w: f32, mut y: f32) {
+    let settings = v.state.danmaku.settings;
+    {
+        let p = v.painter();
+        let line = Rect::from_min_size(Pos2::new(x + 6.0, y + 6.0), Vec2::new(w - 12.0, 1.0));
+        p.rect_filled(line, CornerRadius::same(0), theme::line());
+    }
+    y += 12.0;
+    {
+        let p = v.painter();
+        let head = Rect::from_min_size(Pos2::new(x + 7.0, y), Vec2::new(w - 14.0, 16.0));
+        let title = draw::layout(&p, "弹幕显示", theme::semibold(12.0), theme::INK, 0.24);
+        draw::galley_in(&p, head, title, theme::INK, HAlign::Left);
+        let note = draw::layout(&p, "DANMAKU", theme::mono(10.0), theme::INK_4, 1.0);
+        draw::galley_in(&p, head, note, theme::INK_4, HAlign::Right);
+    }
+    y += DANMAKU_SECTION_HEAD_H - 12.0;
+
+    // 透明度滑块（20%–100%）
+    {
+        let row = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, DANMAKU_OPACITY_H));
+        let track = Rect::from_min_size(
+            Pos2::new(row.left() + 7.0, row.top() + 26.0),
+            Vec2::new(w - 14.0, 20.0),
+        );
+        let (resp, hover) = v.interact("danmaku-opacity", track, Sense::click_and_drag());
+        if resp.is_pointer_button_down_on() || resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if !v.blocked_contains(pos) {
+                    let ratio = ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                    let value = (f32::from(crate::model::danmaku::DANMAKU_OPACITY_MIN)
+                        + ratio * f32::from(100 - crate::model::danmaku::DANMAKU_OPACITY_MIN))
+                    .round() as u8;
+                    v.push(PlaybackAction::SetDanmakuOpacity(value));
+                }
+            }
+        }
+        let p = v.painter();
+        let label = draw::layout(&p, "弹幕透明度", theme::regular(12.5), theme::INK_2, 0.0);
+        p.galley(
+            Pos2::new(row.left() + 7.0, row.top() + 5.0),
+            label,
+            theme::INK_2,
+        );
+        let value = format!("{}%", settings.opacity);
+        let value_g = draw::layout(&p, &value, theme::mono(11.0), theme::INK_3, 0.0);
+        draw::galley_in(
+            &p,
+            Rect::from_min_max(
+                Pos2::new(row.left(), row.top() + 2.0),
+                Pos2::new(row.right() - 7.0, row.top() + 24.0),
+            ),
+            value_g,
+            theme::INK_3,
+            HAlign::Right,
+        );
+        let rail = Rect::from_min_size(
+            Pos2::new(track.left(), track.center().y - 2.0),
+            Vec2::new(track.width(), 4.0),
+        );
+        p.rect_filled(rail, CornerRadius::same(2), theme::rgba(232, 241, 238, 41));
+        let ratio = (f32::from(
+            settings
+                .opacity
+                .clamp(crate::model::danmaku::DANMAKU_OPACITY_MIN, 100),
+        ) - f32::from(crate::model::danmaku::DANMAKU_OPACITY_MIN))
+            / f32::from(100 - crate::model::danmaku::DANMAKU_OPACITY_MIN);
+        let fill_w = (track.width() * ratio).max(4.0);
+        p.rect_filled(
+            Rect::from_min_size(rail.min, Vec2::new(fill_w, 4.0)),
+            CornerRadius::same(2),
+            theme::ACCENT,
+        );
+        let knob = Pos2::new(track.left() + track.width() * ratio, track.center().y);
+        let knob_r = 6.0 * (1.0 + 0.12 * hover);
+        p.circle_filled(knob, knob_r + 3.0, theme::rgba(0xF2, 0xA1, 0x3D, 51));
+        p.circle_filled(knob, knob_r, theme::INK);
+        y += DANMAKU_OPACITY_H;
+    }
+
+    // 字号档位：小 / 标准 / 大
+    {
+        let row = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, DANMAKU_FONT_H));
+        let gap = 4.0;
+        let seg_w = 40.0;
+        let total = seg_w * 3.0 + gap * 2.0;
+        let start = row.right() - 7.0 - total;
+        let p = v.painter();
+        let label = draw::layout(&p, "弹幕字号", theme::regular(12.5), theme::INK_2, 0.0);
+        p.galley(
+            Pos2::new(row.left() + 7.0, row.center().y - label.size().y * 0.5),
+            label,
+            theme::INK_2,
+        );
+        for (i, text) in crate::model::danmaku::DANMAKU_FONT_LABELS
+            .into_iter()
+            .enumerate()
+        {
+            let seg = Rect::from_center_size(
+                Pos2::new(
+                    start + i as f32 * (seg_w + gap) + seg_w * 0.5,
+                    row.center().y,
+                ),
+                Vec2::new(seg_w, 26.0),
+            );
+            let (hover, clicked) = v.click(("danmaku-font", i), seg);
+            if clicked {
+                v.push(PlaybackAction::SetDanmakuFontSize(i as u8));
+            }
+            let p = v.painter();
+            let selected = settings.font_size as usize == i;
+            let fill = if selected {
+                theme::accent_soft()
+            } else if hover > 0.0 {
+                theme::ink_alpha((15.0 * hover) as u8)
+            } else {
+                theme::rgba(0xE8, 0xF1, 0xEE, 18)
+            };
+            draw::pill_bg(&p, seg, 6, fill, Color32::TRANSPARENT);
+            let fg = if selected {
+                theme::ACCENT
+            } else {
+                draw::mix(theme::INK_2, theme::INK, hover)
+            };
+            let g = draw::layout(&p, text, theme::regular(11.5), fg, 0.0);
+            draw::galley_in(&p, seg, g, fg, HAlign::Center);
+        }
+        y += DANMAKU_FONT_H;
+    }
+
+    // 屏蔽类型（三个类型各自开关）
+    {
+        let p = v.painter();
+        let head = Rect::from_min_size(Pos2::new(x + 7.0, y), Vec2::new(w - 14.0, 18.0));
+        let title = draw::layout(&p, "屏蔽类型", theme::regular(11.5), theme::INK_3, 0.0);
+        draw::galley_in(&p, head, title, theme::INK_3, HAlign::Left);
+        let note = draw::layout(&p, "关闭即隐藏", theme::regular(10.5), theme::INK_4, 0.0);
+        draw::galley_in(&p, head, note, theme::INK_4, HAlign::Right);
+        y += DANMAKU_SUBHEAD_H;
+    }
+    for (i, kind) in DanmakuKind::ALL.into_iter().enumerate() {
+        let row = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, DANMAKU_TOGGLE_H));
+        let (hover, clicked) = v.click(("danmaku-kind", i), row);
+        if clicked {
+            v.push(PlaybackAction::ToggleDanmakuKind(kind));
+        }
+        let on = settings.allows_kind(kind);
+        let toggle_t = v.ui.ctx().animate_bool_with_time(
+            Id::unique(("shutter", ("danmaku-kind-switch", i))),
+            on,
+            0.2,
+        );
+        let p = v.painter();
+        if hover > 0.0 {
+            p.rect_filled(
+                row,
+                CornerRadius::same(8),
+                theme::rgba(0xEC, 0xF4, 0xF0, (11.0 * hover).round() as u8),
+            );
+        }
+        let fg = draw::mix(theme::INK_2, theme::INK, hover);
+        let title = draw::layout(&p, kind.label(), theme::regular(12.0), fg, 0.0);
+        let title_h = title.size().y;
+        let hint = draw::layout(&p, kind.hint(), theme::regular(10.0), theme::INK_4, 0.0);
+        let block_h = title_h + 1.0 + hint.size().y;
+        let ty = row.center().y - block_h * 0.5;
+        p.galley(Pos2::new(row.left() + 7.0, ty), title, fg);
+        p.galley(
+            Pos2::new(row.left() + 7.0, ty + title_h + 1.0),
+            hint,
+            theme::INK_4,
+        );
+        let switch = Rect::from_min_size(
+            Pos2::new(row.right() - 7.0 - 34.0, row.center().y - 10.0),
+            Vec2::new(34.0, 20.0),
+        );
+        let track = draw::mix(
+            theme::rgba(0xE8, 0xF1, 0xEE, 41),
+            theme::rgba(0xF2, 0xA1, 0x3D, 77),
+            toggle_t,
+        );
+        p.rect_filled(switch, CornerRadius::same(10), track);
+        let knob = Pos2::new(
+            switch.left() + 3.0 + 7.0 + 14.0 * toggle_t,
+            switch.center().y,
+        );
+        p.circle_filled(knob, 7.0, draw::mix(theme::INK_2, theme::ACCENT, toggle_t));
+        y += DANMAKU_TOGGLE_H;
     }
 }

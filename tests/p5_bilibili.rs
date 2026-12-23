@@ -516,6 +516,7 @@ fn mock_video(
         duration,
         uploader: uploader.to_owned(),
         pubdate,
+        progress: 0,
         source,
     }
 }

@@ -7,7 +7,8 @@ use eframe::egui::{CornerRadius, Galley, Painter, Pos2, Rect, Stroke, StrokeKind
 use crate::icons::Icon;
 use crate::model::film::{self, format_clock, format_duration};
 use crate::model::playback::{PlaybackAction, PlaybackState, SideTab};
-use crate::model::plugin;
+use crate::model::plugin::{self, SourceId};
+use crate::model::smb;
 use crate::theme;
 use crate::ui::draw::{self, HAlign, View};
 
@@ -414,7 +415,12 @@ fn draw_drive_card(assets: &crate::assets::Assets, p: &Painter, card_rect: Rect)
     } else {
         None
     };
-    let top_right = if !source.is_local() {
+    let top_right = if source == SourceId::Smb {
+        real_root
+            .as_ref()
+            .map(|(_, size)| size.clone())
+            .unwrap_or_else(|| "局域网共享".to_owned())
+    } else if !source.is_local() {
         "远程来源".to_owned()
     } else {
         real_root
@@ -451,7 +457,13 @@ fn draw_drive_card(assets: &crate::assets::Assets, p: &Painter, card_rect: Rect)
         theme::INK_4,
         HAlign::Left,
     );
-    let foot_right = if !source.is_local() {
+    let foot_right = if source == SourceId::Smb {
+        if film::using_real_library() {
+            "SMB 共享 · 已同步".to_owned()
+        } else {
+            "待扫描 · 演示".to_owned()
+        }
+    } else if !source.is_local() {
         if film::using_real_library() {
             format!("{} 直连 · 已同步", source.short_label())
         } else {
@@ -518,7 +530,10 @@ fn info_value_width(inner_w: f32) -> f32 {
 }
 
 fn info_path_title(state: &PlaybackState) -> &'static str {
-    if plugin::active().is_local() && !film::path_is_remote(state.film().path) {
+    let source = plugin::active();
+    if source == SourceId::Smb {
+        "共享路径"
+    } else if source.is_local() && !film::path_is_remote(state.film().path) {
         INFO_PATH_TITLE
     } else {
         "来源地址"
@@ -533,6 +548,18 @@ fn info_note_text(state: &PlaybackState) -> String {
                 .to_owned()
         } else {
             INFO_NOTE.to_owned()
+        }
+    } else if source == SourceId::Smb {
+        if film::using_real_library() {
+            format!(
+                "来源：{}。影片经局域网共享挂载后由内嵌 FFmpeg 直接解码播放，需保持同一局域网。",
+                source.name()
+            )
+        } else {
+            format!(
+                "来源：{}。当前展示为界面演示数据，添加共享并扫描后会替换为局域网片库。",
+                source.name()
+            )
         }
     } else if film::using_real_library() && film::path_is_remote(state.film().path) {
         format!(
@@ -561,9 +588,14 @@ fn info_path_layout(
         theme::INK_4,
         1.2,
     );
+    let shown_path = if plugin::active() == SourceId::Smb {
+        smb::display_path(state.film().path)
+    } else {
+        state.film().path.to_owned()
+    };
     let path = draw::layout_wrapped(
         painter,
-        state.film().path,
+        &shown_path,
         theme::mono(10.5),
         theme::INK_3,
         0.0,

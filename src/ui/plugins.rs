@@ -1,4 +1,4 @@
-//! 「片库插件」管理面板：模态卡片列表（本地 / Jellyfin / Emby / Bilibili）。
+//! 「片库插件」管理面板：模态卡片列表（本地 / Jellyfin / Emby / Bilibili / 抖音 / SMB）。
 //!
 //! P1 只做来源注册、启停、切换与接入说明展开，不发起任何网络请求；视觉沿用片库
 //! Overlay 的深色面板、遮罩、圆角与暖琥珀强调色。
@@ -18,6 +18,7 @@ const HEADER_H: f32 = 58.0;
 const INTRO_H: f32 = 34.0;
 const CARD_H: f32 = 78.0;
 const CARD_GAP: f32 = 8.0;
+const CARD_GAP_COMPACT: f32 = 6.0;
 const FOOTER_H: f32 = 54.0;
 const SWITCH_W: f32 = 38.0;
 const SWITCH_H: f32 = 22.0;
@@ -31,12 +32,12 @@ const DEFAULT_HINT: &str = "点击来源卡片切换当前片库；右侧开关�
 pub struct PluginLayout {
     pub panel: Rect,
     pub close: Rect,
-    pub cards: [Rect; 4],
+    pub cards: [Rect; 6],
     /// 卡片可点击切换来源的区域（排除右侧开关与操作按钮）。
-    pub bodies: [Rect; 4],
+    pub bodies: [Rect; 6],
     /// 在线插件的启停开关；本地片库为 None。
-    pub toggles: [Option<Rect>; 4],
-    pub actions: [Rect; 4],
+    pub toggles: [Option<Rect>; 6],
+    pub actions: [Rect; 6],
 }
 
 pub fn layout(screen: Rect) -> PluginLayout {
@@ -44,8 +45,17 @@ pub fn layout(screen: Rect) -> PluginLayout {
         .min(screen.width() - 32.0)
         .max(320.0)
         .min(screen.width().max(1.0));
-    let panel_h = (HEADER_H + INTRO_H + 4.0 * CARD_H + 3.0 * CARD_GAP + FOOTER_H)
-        .min((screen.height() - 24.0).max(240.0));
+    let count = SourceId::ALL.len();
+    let full_h =
+        HEADER_H + INTRO_H + count as f32 * CARD_H + (count - 1) as f32 * CARD_GAP + FOOTER_H;
+    let panel_h = full_h.min((screen.height() - 24.0).max(240.0));
+    let gap = if panel_h < full_h {
+        CARD_GAP_COMPACT
+    } else {
+        CARD_GAP
+    };
+    let cards_avail = (panel_h - HEADER_H - INTRO_H - FOOTER_H).max(120.0);
+    let card_h = ((cards_avail - (count - 1) as f32 * gap) / count as f32).clamp(64.0, CARD_H);
     let panel = Rect::from_center_size(screen.center(), Vec2::new(panel_w, panel_h));
 
     let close = Rect::from_center_size(
@@ -56,15 +66,15 @@ pub fn layout(screen: Rect) -> PluginLayout {
     let card_x = panel.left() + PAD_X;
     let card_w = (panel.width() - PAD_X * 2.0).max(40.0);
     let cards_top = panel.top() + HEADER_H + INTRO_H;
-    let mut cards = [Rect::NOTHING; 4];
-    let mut bodies = [Rect::NOTHING; 4];
-    let mut toggles = [None; 4];
-    let mut actions = [Rect::NOTHING; 4];
+    let mut cards = [Rect::NOTHING; 6];
+    let mut bodies = [Rect::NOTHING; 6];
+    let mut toggles = [None; 6];
+    let mut actions = [Rect::NOTHING; 6];
 
     for (i, source) in SourceId::ALL.into_iter().enumerate() {
         let card = Rect::from_min_size(
-            Pos2::new(card_x, cards_top + i as f32 * (CARD_H + CARD_GAP)),
-            Vec2::new(card_w, CARD_H),
+            Pos2::new(card_x, cards_top + i as f32 * (card_h + gap)),
+            Vec2::new(card_w, card_h),
         );
         cards[i] = card;
 
@@ -108,7 +118,8 @@ fn source_icon(source: SourceId) -> Icon {
     match source {
         SourceId::Local => Icon::HardDrives,
         SourceId::Jellyfin | SourceId::Emby => Icon::MonitorPlay,
-        SourceId::Bilibili => Icon::Play,
+        SourceId::Bilibili | SourceId::Douyin => Icon::Play,
+        SourceId::Smb => Icon::HardDrives,
     }
 }
 
@@ -122,6 +133,8 @@ pub fn draw(v: &mut View, screen: Rect) {
 
     if v.state.jellyfin_dialog.is_none()
         && v.state.bilibili_dialog.is_none()
+        && v.state.douyin_dialog.is_none()
+        && v.state.smb_dialog.is_none()
         && scrim_clicked(v.ui, screen, panel)
     {
         v.push(PlaybackAction::ClosePluginPanel);
@@ -173,7 +186,10 @@ pub fn draw(v: &mut View, screen: Rect) {
         .iter()
         .filter(|s| plugin::is_enabled(**s))
         .count();
-    let subtitle = format!("SOURCE PLUGINS · 4 个内置来源 · {enabled_count} 个已启用");
+    let subtitle = format!(
+        "SOURCE PLUGINS · {} 个内置来源 · {enabled_count} 个已启用",
+        SourceId::ALL.len()
+    );
     let sub_g = draw::layout(&p, &subtitle, theme::mono(9.5), theme::INK_4, 1.1);
     p.galley(Pos2::new(title_x, panel.top() + 33.5), sub_g, theme::INK_4);
 
@@ -221,7 +237,7 @@ pub fn draw(v: &mut View, screen: Rect) {
         HAlign::Left,
     );
 
-    // ── 4 张来源卡片 ─────────────────────────────────────────────────
+    // ── 6 张来源卡片（窗口偏矮时压缩卡片高度，避免盖住底栏）───────────
     for (i, source) in SourceId::ALL.into_iter().enumerate() {
         draw_card(v, &l, i, source);
     }
@@ -266,6 +282,8 @@ pub fn draw(v: &mut View, screen: Rect) {
             SourceId::Jellyfin => "请先启用 Jellyfin 插件，即可接入服务器连接配置。",
             SourceId::Emby => "请先启用 Emby 插件，即可接入服务器连接配置。",
             SourceId::Bilibili => "请先启用 Bilibili 插件，即可打开扫码登录。",
+            SourceId::Douyin => "请先启用抖音插件，即可粘贴 Cookie 登录并浏览推荐。",
+            SourceId::Smb => "请先启用 SMB / 局域网共享插件，即可添加共享设备。",
             SourceId::Local => "本地片库始终启用，可扫描本机文件夹并离线播放。",
         },
         None => DEFAULT_HINT,

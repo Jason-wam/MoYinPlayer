@@ -138,6 +138,21 @@ for f in "$FRAMEWORKS"/*.dylib; do
   done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
 done
 
+echo "==> [4/6] 校验依赖路径"
+bad_refs=0
+for target in "$MACOS_DIR/$BIN_NAME" "$FRAMEWORKS"/*.dylib; do
+  while IFS= read -r dep; do
+    [ -z "$dep" ] && continue
+    if ! is_system_lib "$dep"; then
+      echo "错误：$target 仍引用外部动态库 $dep" >&2
+      bad_refs=1
+    fi
+  done < <(otool -L "$target" | tail -n +2 | awk '{print $1}')
+done
+if [ "$bad_refs" -ne 0 ]; then
+  exit 1
+fi
+
 echo "==> [5/6] ad-hoc 签名"
 for f in "$FRAMEWORKS"/*.dylib; do
   codesign --force --sign - --timestamp=none "$f" >/dev/null

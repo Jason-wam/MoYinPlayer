@@ -48,6 +48,8 @@ pub struct EngineSnapshot {
     pub audio_error: Option<String>,
     /// 最近一次 seek 失败的序号与原因（seq 递增；正常 seek 不清除，由界面按序号去重提示）。
     pub seek_warning: Option<(u64, String)>,
+    /// 首帧是否已经解码并发布；用于界面在打开远程流 / 起播期间显示 loading。
+    pub ready: bool,
     pub frame: Option<Arc<FrameData>>,
 }
 
@@ -83,6 +85,7 @@ struct Status {
     audio_active: bool,
     audio_error: Option<String>,
     seek_warning: Option<(u64, String)>,
+    ready: bool,
 }
 
 impl Shared {
@@ -207,6 +210,7 @@ impl MediaEngine {
             audio_active: status.audio_active,
             audio_error: status.audio_error,
             seek_warning: status.seek_warning.clone(),
+            ready: status.ready,
             frame: self.shared.frame(),
         }
     }
@@ -806,6 +810,9 @@ impl Worker {
         self.last_shown_pts = frame_data.pts;
         if let Ok(mut slot) = self.shared.frame.lock() {
             *slot = Some(Arc::new(data));
+        }
+        if let Ok(mut status) = self.shared.status.lock() {
+            status.ready = true;
         }
     }
 

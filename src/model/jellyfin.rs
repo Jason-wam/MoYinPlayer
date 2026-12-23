@@ -788,7 +788,7 @@ fn fnv1a(text: &str) -> u32 {
     hash
 }
 
-fn poster_file_name(film_id: &str) -> String {
+pub fn poster_file_name(film_id: &str) -> String {
     let mut prefix: String = film_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -1214,6 +1214,24 @@ pub fn commit_children(
     parent_id: &str,
     fetched: &FetchedChildren,
 ) -> Result<ChildrenInstalled, String> {
+    commit_children_inner(config_dir, parent_id, fetched, true)
+}
+
+/// 提交文件夹子项的异步图片版本：新封面字节只写缓存不解码，界面绘制时由 `Assets` 后台加载。
+pub fn commit_children_lazy(
+    config_dir: &Path,
+    parent_id: &str,
+    fetched: &FetchedChildren,
+) -> Result<ChildrenInstalled, String> {
+    commit_children_inner(config_dir, parent_id, fetched, false)
+}
+
+fn commit_children_inner(
+    config_dir: &Path,
+    parent_id: &str,
+    fetched: &FetchedChildren,
+    decode_posters: bool,
+) -> Result<ChildrenInstalled, String> {
     let kind = fetched.kind;
     let mut tree = lock_read(kind)
         .tree
@@ -1253,17 +1271,25 @@ pub fn commit_children(
     let mut poster_warning: Option<String> = None;
     for remote in &fetched.films {
         let film_id = kind.film_id(&remote.id);
-        let decoded = poster_by_remote_id
-            .get(remote.id.as_str())
-            .and_then(|poster| decode_poster_rgba(&poster.bytes).map(|rgba| (poster, rgba)));
+        let downloaded = poster_by_remote_id.get(remote.id.as_str());
         let mut poster_file = None;
-        if let Some((poster, rgba)) = decoded {
+        if decode_posters {
+            let decoded = downloaded
+                .and_then(|poster| decode_poster_rgba(&poster.bytes).map(|rgba| (poster, rgba)));
+            if let Some((poster, rgba)) = decoded {
+                let file_name = poster_file_name(&film_id);
+                if let Err(err) = fs::write(poster_dir.join(&file_name), &poster.bytes) {
+                    poster_warning.get_or_insert_with(|| format!("保存海报缓存失败：{err}"));
+                }
+                poster_file = Some(file_name);
+                posters_rgba.push((film_id.clone(), rgba));
+            }
+        } else if let Some(poster) = downloaded {
             let file_name = poster_file_name(&film_id);
             if let Err(err) = fs::write(poster_dir.join(&file_name), &poster.bytes) {
                 poster_warning.get_or_insert_with(|| format!("保存海报缓存失败：{err}"));
             }
             poster_file = Some(file_name);
-            posters_rgba.push((film_id.clone(), rgba));
         }
         if let Some(index) = cache_films.iter().position(|film| film.id == film_id) {
             if poster_file.is_some() {
@@ -1467,6 +1493,50 @@ pub fn store_frame_thumbnail(
     Ok(poster)
 }
 
+/// 把从视频流解码出的首帧保存为持久封面（异步图片版本）：只写 PNG 与片库缓存，不在 UI 线程解码校验。
+pub fn store_frame_thumbnail_lazy(
+    config_dir: &Path,
+    film_id: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), String> {
+    if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+        return Err("首帧缩略图尺寸无效".to_owned());
+    }
+    let kind = ServerKind::from_film_id(film_id);
+    let mut cache = read_cache(&cache_path_in_for(kind, config_dir))
+        .map_err(|err| format!("读取片库缓存失败：{err}"))?
+        .ok_or_else(|| "片库缓存尚未初始化".to_owned())?;
+    let poster_dir = poster_dir_in_for(kind, config_dir);
+    let index = cache
+        .films
+        .iter()
+        .position(|film| film.id == film_id)
+        .ok_or_else(|| "片库缓存中没有该影片".to_owned())?;
+    if let Some(existing) = cache.films[index].poster_file.clone() {
+        if poster_dir.join(existing).is_file() {
+            return Ok(());
+        }
+    }
+    let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "首帧缩略图数据无效".to_owned())?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|err| format!("编码首帧缩略图失败：{err}"))?;
+    let bytes = cursor.into_inner();
+    fs::create_dir_all(&poster_dir).map_err(|err| format!("创建海报缓存目录失败：{err}"))?;
+    let file_name = poster_file_name(film_id);
+    fs::write(poster_dir.join(&file_name), &bytes)
+        .map_err(|err| format!("保存首帧缩略图失败：{err}"))?;
+    cache.films[index].poster_file = Some(file_name);
+    cache.films[index].img = PLACEHOLDER_IMAGE.to_owned();
+    write_json_atomic(&cache_path_in_for(kind, config_dir), &cache)
+        .map_err(|err| format!("写入片库缓存失败：{err}"))?;
+    Ok(())
+}
+
 /// 已加载文件夹中仍缺封面的直接子影片（film_id, 流地址），供进入文件夹时后台抽帧。
 pub fn folder_missing_poster_streams(parent_id: &str) -> Vec<(String, String)> {
     folder_missing_poster_streams_for(ServerKind::Jellyfin, parent_id)
@@ -1512,10 +1582,34 @@ pub fn prepare_startup(configured: &JellyfinPrefs, config_dir: &Path) -> Startup
 }
 
 /// 按服务器类型执行启动恢复（Jellyfin / Emby 各自的凭据槽位、缓存与海报目录）。
+/// 同步解码全部缓存海报，供测试与传统调用方使用；桌面应用启动请使用 `prepare_startup_lazy_for`。
 pub fn prepare_startup_for(
     kind: ServerKind,
     configured: &JellyfinPrefs,
     config_dir: &Path,
+) -> StartupLibrary {
+    prepare_startup_inner(kind, configured, config_dir, true)
+}
+
+/// 启动恢复的异步图片版本：只恢复凭据、片库缓存与媒体树，不解码海报；
+/// 海报由 `Assets` 在界面绘制到对应影片时按需读取并后台解码。
+pub fn prepare_startup_lazy(configured: &JellyfinPrefs, config_dir: &Path) -> StartupLibrary {
+    prepare_startup_inner(ServerKind::Jellyfin, configured, config_dir, false)
+}
+
+pub fn prepare_startup_lazy_for(
+    kind: ServerKind,
+    configured: &JellyfinPrefs,
+    config_dir: &Path,
+) -> StartupLibrary {
+    prepare_startup_inner(kind, configured, config_dir, false)
+}
+
+fn prepare_startup_inner(
+    kind: ServerKind,
+    configured: &JellyfinPrefs,
+    config_dir: &Path,
+    decode_posters: bool,
 ) -> StartupLibrary {
     let prefs = configured.clone().normalized();
     let token = load_token_from_for(kind, config_dir);
@@ -1553,14 +1647,16 @@ pub fn prepare_startup_for(
         Ok(Some(cache)) if cache.prefs.server_url.trim() == prefs.server_url.trim() => {
             films = cache.films.iter().map(cached_to_film).collect();
             tree = cache.tree;
-            let poster_dir = poster_dir_in_for(kind, config_dir);
-            for cached in &cache.films {
-                let Some(file) = cached.poster_file.as_deref() else {
-                    continue;
-                };
-                if let Ok(bytes) = fs::read(poster_dir.join(file)) {
-                    if let Some(rgba) = decode_poster_rgba(&bytes) {
-                        posters.push((cached.id.clone(), rgba));
+            if decode_posters {
+                let poster_dir = poster_dir_in_for(kind, config_dir);
+                for cached in &cache.films {
+                    let Some(file) = cached.poster_file.as_deref() else {
+                        continue;
+                    };
+                    if let Ok(bytes) = fs::read(poster_dir.join(file)) {
+                        if let Some(rgba) = decode_poster_rgba(&bytes) {
+                            posters.push((cached.id.clone(), rgba));
+                        }
                     }
                 }
             }

@@ -386,17 +386,17 @@ fn play_button_and_frame_click_toggle_but_badge_click_does_not() {
     let mut h = Harness::new();
 
     // 中央播放键
-    h.click(Pos2::new(687.0, 781.0));
+    h.click(Pos2::new(687.0, 856.0));
     assert!(h.state.playing, "点击中央播放键应开始播放");
 
     // 暂停后再点放映画面空白处
-    h.click(Pos2::new(687.0, 781.0));
+    h.click(Pos2::new(687.0, 856.0));
     assert!(!h.state.playing);
     h.click(Pos2::new(687.0, 300.0));
     assert!(h.state.playing, "点击放映画面应切换播放/暂停");
 
     // 点击左上角状态徽章不触发
-    h.click(Pos2::new(687.0, 781.0));
+    h.click(Pos2::new(687.0, 856.0));
     assert!(!h.state.playing);
     h.click(Pos2::new(300.0, 100.0));
     assert!(!h.state.playing, "点击徽章不应切换播放状态");
@@ -407,7 +407,7 @@ fn transport_step_buttons_switch_films_and_update_all_texts() {
     let mut h = Harness::new();
 
     // 下一部按钮：暂停时切换保持暂停
-    h.click(Pos2::new(793.0, 781.0));
+    h.click(Pos2::new(793.0, 856.0));
     assert_eq!(h.state.current, 1);
     assert!(!h.state.playing);
     let texts = h.frame();
@@ -423,14 +423,14 @@ fn transport_step_buttons_switch_films_and_update_all_texts() {
     assert!(has_text(&texts, "00:42:10"));
 
     // 上一部按钮回到《雾港》，恢复原进度
-    h.click(Pos2::new(581.0, 781.0));
+    h.click(Pos2::new(581.0, 856.0));
     assert_eq!(h.state.current, 0);
     let texts = h.frame();
     assert!(has_text(&texts, "雾港"));
     assert!(has_text(&texts, "本地典藏 · NO. 01"));
 
     // 上一部从第 0 部循环到第 7 部
-    h.click(Pos2::new(581.0, 781.0));
+    h.click(Pos2::new(581.0, 856.0));
     assert_eq!(h.state.current, FILMS.len() - 1);
     let texts = h.frame();
     assert!(has_text(&texts, "末场电影"));
@@ -460,8 +460,8 @@ fn queue_row_click_autoplays_and_replaces_environs() {
 #[test]
 fn timeline_click_and_drag_seek_across_film() {
     let mut h = Harness::new();
-    // 时间轴轨道：x 264..1110 (宽 846)，y 700.125..728.125
-    h.click(Pos2::new(687.0, 714.0));
+    // 时间轴轨道：x 264..1110 (宽 846)，y 774.75..802.75
+    h.click(Pos2::new(687.0, 788.0));
     assert!(
         (h.state.position - h.state.duration() * 0.5).abs() < 20.0,
         "点击轨道中点应跳到约 50%，实际 {}",
@@ -473,7 +473,7 @@ fn timeline_click_and_drag_seek_across_film() {
     // 拖动：25% → 75%
     let x25 = 264.0 + 846.0 * 0.25;
     let x75 = 264.0 + 846.0 * 0.75;
-    h.drag(Pos2::new(x25, 714.0), Pos2::new(x75, 714.0));
+    h.drag(Pos2::new(x25, 788.0), Pos2::new(x75, 788.0));
     assert!(
         (h.state.position - h.state.duration() * 0.75).abs() < 40.0,
         "拖动到 75% 附近，实际 {}",
@@ -485,13 +485,13 @@ fn timeline_click_and_drag_seek_across_film() {
 fn rewind_forward_buttons_seek_with_toast() {
     let mut h = Harness::new();
     let start = h.state.position;
-    h.click(Pos2::new(743.0, 781.0)); // 前进
+    h.click(Pos2::new(743.0, 856.0)); // 前进
     assert_eq!(h.state.position, start + 10.0);
     h.frame();
     let texts = h.frame();
     assert!(has_text(&texts, "前进 10 秒"));
 
-    h.click(Pos2::new(631.0, 781.0)); // 后退
+    h.click(Pos2::new(631.0, 856.0)); // 后退
     assert_eq!(h.state.position, start);
 }
 
@@ -499,11 +499,11 @@ fn rewind_forward_buttons_seek_with_toast() {
 fn volume_slider_click_drag_and_mute_button() {
     let mut h = Harness::new();
     // 滑块：x 308..402，中心 y 781
-    h.click(Pos2::new(355.0, 781.0));
+    h.click(Pos2::new(355.0, 856.0));
     assert_eq!(h.state.volume, 50);
     assert!(!h.state.muted);
 
-    h.drag(Pos2::new(355.0, 781.0), Pos2::new(383.2, 781.0)); // 80%
+    h.drag(Pos2::new(355.0, 856.0), Pos2::new(383.2, 856.0)); // 80%
     assert!(
         (h.state.volume as i32 - 80).abs() <= 1,
         "拖到 80%，实际 {}",
@@ -511,20 +511,20 @@ fn volume_slider_click_drag_and_mute_button() {
     );
 
     // 拖到最左端 → 0 自动静音
-    h.drag(Pos2::new(355.0, 781.0), Pos2::new(308.0, 781.0));
+    h.drag(Pos2::new(355.0, 856.0), Pos2::new(308.0, 856.0));
     assert_eq!(h.state.volume, 0);
     assert!(h.state.muted);
 
     // 点击喇叭恢复：原音量为 0 回到默认 68
-    h.click(Pos2::new(282.0, 781.0));
+    h.click(Pos2::new(282.0, 856.0));
     assert!(!h.state.muted);
     assert_eq!(h.state.volume, 68);
 
     // 再点静音，再点恢复到原音量
-    h.click(Pos2::new(282.0, 781.0));
+    h.click(Pos2::new(282.0, 856.0));
     assert!(h.state.muted);
     assert_eq!(h.state.volume, 68);
-    h.click(Pos2::new(282.0, 781.0));
+    h.click(Pos2::new(282.0, 856.0));
     assert!(!h.state.muted);
     assert_eq!(h.state.volume, 68);
 }
@@ -536,7 +536,7 @@ fn subtitle_toggle_hides_caption_after_fade() {
     assert!(has_text(&texts, "别回头，灯还亮着。"));
 
     // 字幕按钮（非紧凑布局）：位于工具区最左，约 x 888, y 781
-    h.click(Pos2::new(888.0, 781.0));
+    h.click(Pos2::new(888.0, 856.0));
     assert!(!h.state.subtitles);
     // 等淡出动画结束（0.25s）
     for _ in 0..20 {
@@ -548,7 +548,7 @@ fn subtitle_toggle_hides_caption_after_fade() {
         "关闭字幕后字幕应消失"
     );
 
-    h.click(Pos2::new(888.0, 781.0));
+    h.click(Pos2::new(888.0, 856.0));
     assert!(h.state.subtitles);
     for _ in 0..20 {
         h.frame_with(Vec::new(), 1.0 / 60.0);
@@ -568,7 +568,7 @@ fn rate_button_cycles_and_displays_value() {
         (0.75, "0.75×"),
         (1.0, "1.0×"),
     ] {
-        h.click(Pos2::new(1011.0, 781.0));
+        h.click(Pos2::new(1011.0, 856.0));
         assert_eq!(h.state.rate(), expected_state);
         let texts = h.frame();
         assert!(

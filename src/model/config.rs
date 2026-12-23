@@ -16,14 +16,34 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::bilibili::BilibiliPrefs;
+use super::danmaku::DanmakuSettings;
+use super::douyin::DouyinPrefs;
 use super::jellyfin::JellyfinPrefs;
 use super::playback::{Settings, RATES};
 use super::plugin::SourceId;
+use super::smb::SmbPrefs;
 
 pub const CONFIG_VERSION: u32 = 1;
 const CONFIG_DIR_NAME: &str = "MoBanPlayer";
 const CONFIG_DIR_NAME_UNIX: &str = "moban-player";
 const CONFIG_FILE: &str = "state.json";
+
+fn default_enabled() -> [bool; 6] {
+    [true; 6]
+}
+
+/// 兼容旧版 4 / 5 项 `enabled` 配置：读到更短的数组时补齐为默认启用（新增来源默认启用）。
+fn deserialize_enabled<'de, D>(deserializer: D) -> Result<[bool; 6], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<bool>::deserialize(deserializer)?;
+    let mut enabled = [true; 6];
+    for (index, value) in values.into_iter().take(6).enumerate() {
+        enabled[index] = value;
+    }
+    Ok(enabled)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,7 +51,8 @@ pub struct AppConfig {
     pub version: u32,
     pub active_source: SourceId,
     /// 顺序与 `SourceId::ALL` 一致；第 0 项（本地）始终为 true。
-    pub enabled: [bool; 4],
+    #[serde(default = "default_enabled", deserialize_with = "deserialize_enabled")]
+    pub enabled: [bool; 6],
     pub settings: Settings,
     pub volume: u8,
     pub muted: bool,
@@ -52,6 +73,12 @@ pub struct AppConfig {
     pub emby: JellyfinPrefs,
     /// Bilibili 登录的非敏感信息（UID、昵称，P5）；Cookie 存独立凭据文件。
     pub bilibili: BilibiliPrefs,
+    /// 抖音登录的非敏感信息（uid、昵称，P8）；Cookie 存独立凭据文件。
+    pub douyin: DouyinPrefs,
+    /// 弹幕显示偏好（透明度、字号、按类型屏蔽）。
+    pub danmaku: DanmakuSettings,
+    /// SMB / 局域网共享配置（多个共享项；密码存独立凭据文件）。
+    pub smb: SmbPrefs,
 }
 
 impl Default for AppConfig {
@@ -74,6 +101,9 @@ impl Default for AppConfig {
             jellyfin: JellyfinPrefs::default(),
             emby: JellyfinPrefs::default(),
             bilibili: BilibiliPrefs::default(),
+            douyin: DouyinPrefs::default(),
+            danmaku: DanmakuSettings::default(),
+            smb: SmbPrefs::default(),
         }
     }
 }
@@ -112,6 +142,9 @@ impl AppConfig {
         self.jellyfin = std::mem::take(&mut self.jellyfin).normalized();
         self.emby = std::mem::take(&mut self.emby).normalized();
         self.bilibili = std::mem::take(&mut self.bilibili).normalized();
+        self.douyin = std::mem::take(&mut self.douyin).normalized();
+        self.danmaku = self.danmaku.normalized();
+        self.smb = std::mem::take(&mut self.smb).normalized();
         self
     }
 }

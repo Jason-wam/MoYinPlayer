@@ -412,6 +412,10 @@ static JELLYFIN_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 static EMBY_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 /// Bilibili 个人片库（P5）：登录并同步后安装，未登录时回退演示条目。
 static BILIBILI_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
+/// 抖音浏览/播放过的影片（P8）：从动态浏览结果按需追加，未浏览时回退演示条目。
+static DOUYIN_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
+/// SMB 局域网共享聚合片库：多个共享扫描合并后安装，未扫描时回退演示条目。
+static SMB_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 
 /// 在线来源对应的真实片库槽位（本地来源返回 None）。
 fn server_runtime(source: SourceId) -> Option<&'static RwLock<Option<&'static [Film]>>> {
@@ -419,6 +423,8 @@ fn server_runtime(source: SourceId) -> Option<&'static RwLock<Option<&'static [F
         SourceId::Jellyfin => Some(&JELLYFIN_RUNTIME),
         SourceId::Emby => Some(&EMBY_RUNTIME),
         SourceId::Bilibili => Some(&BILIBILI_RUNTIME),
+        SourceId::Douyin => Some(&DOUYIN_RUNTIME),
+        SourceId::Smb => Some(&SMB_RUNTIME),
         SourceId::Local => None,
     }
 }
@@ -540,10 +546,17 @@ pub fn restore_demo_library() {
     if let Ok(mut guard) = BILIBILI_RUNTIME.write() {
         *guard = None;
     }
+    if let Ok(mut guard) = DOUYIN_RUNTIME.write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = SMB_RUNTIME.write() {
+        *guard = None;
+    }
     REMOTE_RUNTIME.store(false, Ordering::Relaxed);
     plugin::reset();
     super::jellyfin::reset_runtime();
     super::bilibili::reset_runtime();
+    super::smb::reset_runtime();
 }
 
 /// 把运行期字符串转为 `Film` 需要的 `'static` 引用（每次扫描数量有限）。

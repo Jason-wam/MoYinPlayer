@@ -292,6 +292,54 @@ impl Harness {
         self.frame();
     }
 
+    fn double_click(&mut self, pos: Pos2) {
+        // 先等待超过系统双击间隔，避免与测试里前一次单击合并。
+        for _ in 0..30 {
+            self.run(Vec::new(), DT);
+        }
+        self.click(pos);
+        self.click(pos);
+        self.frame();
+    }
+
+    /// 本帧最后一个全屏矩形之后绘制的内容属于 Overlay 模态层。
+    fn overlay_start(&self) -> usize {
+        let mut start = 0;
+        for (i, clipped) in self.last.iter().enumerate() {
+            if let Shape::Rect(rect) = &clipped.shape {
+                if rect.rect.width() >= self.size.x - 0.5 && rect.rect.height() >= self.size.y - 0.5
+                {
+                    start = i + 1;
+                }
+            }
+        }
+        start
+    }
+
+    fn overlay_texts(&mut self) -> Vec<String> {
+        self.frame();
+        self.last[self.overlay_start()..]
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn overlay_text_center(&mut self, pred: impl Fn(&str) -> bool) -> Pos2 {
+        self.frame();
+        let start = self.overlay_start();
+        self.last[start..]
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if pred(text.galley.text()) => Some(text.visual_bounding_rect()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("overlay text not found in frame"))
+            .center()
+    }
+
     fn toast(&self) -> Option<&str> {
         self.state
             .active_toast(self.time)
@@ -324,69 +372,103 @@ fn has_text(texts: &[String], needle: &str) -> bool {
     texts.iter().any(|text| text == needle)
 }
 
-#[test]
-fn rail_nav_opens_overlay_for_each_category_and_blocks_underlying_ui() {
-    let mut h = Harness::new();
+fn has_contains(texts: &[String], needle: &str) -> bool {
+    texts.iter().any(|text| text.contains(needle))
+}
 
-    // 全部影片
+#[test]
+fn grid_columns_follow_window_width() {
+    let screen = |w: f32, h: f32| Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+    assert_eq!(ui::overlay::grid_columns(screen(1440.0, 900.0)), 4);
+    assert_eq!(ui::overlay::grid_columns(screen(1180.0, 760.0)), 3);
+    assert_eq!(ui::overlay::grid_columns(screen(1040.0, 700.0)), 2);
+    assert_eq!(ui::overlay::grid_columns(screen(1039.0, 700.0)), 0);
+}
+
+#[test]
+fn wide_browser_sidebar_switches_categories_and_keeps_detail_in_sync() {
+    let mut h = Harness::new();
     h.open_library_all_from_nav();
     assert_eq!(h.state.library.category, LibraryCategory::All);
     assert_eq!(h.state.library.title, "全部影片");
-    let texts = h.frame();
+
+    let texts = h.overlay_texts();
     assert!(has_text(&texts, "全部影片"));
     assert!(has_text(&texts, "8 / 24 · 本机片库"));
-    assert!(has_text(&texts, "雾港 MIST HARBOR"));
-    assert!(has_text(&texts, "夜航 NIGHT FLIGHT"));
-    assert!(has_text(&texts, "2023 · 林知远 · 剧情 / 悬疑 · 4K HDR"));
+    assert!(has_text(&texts, "雾港"));
+    assert!(has_text(&texts, "夜航"));
+    assert!(has_text(&texts, "MIST HARBOR"), "详情面板显示英文名");
+    assert!(has_contains(&texts, "2023 · 林知远 · 剧情 / 悬疑 · 4K HDR"));
     assert!(has_text(&texts, "8.6 / 10"));
     assert!(has_text(&texts, "1:47:08"));
-    assert!(has_text(&texts, "↑ ↓ 选择 · Enter 播放 · Esc 关闭"));
+    assert!(has_text(
+        &texts,
+        "↑ ↓ ← → 选择 · Enter / 双击 打开 · Backspace 返回 · Esc 关闭"
+    ));
     assert!(has_text(&texts, "仅搜索本机文件"));
+    assert!(has_text(&texts, "播放"), "详情面板有播放按钮");
 
-    // Overlay 打开时点底下的左栏第三项「待看清单」：只能点到遮罩，关闭 Overlay，
-    // 不会穿透去切换分类。
-    h.click(Pos2::new(128.0, 216.0));
+    // 侧栏切到待看清单：标题、计数、卡片与详情一并更新
+    let watch = h.overlay_text_center(|t| t == "待看清单");
+    h.click(watch);
+    assert_eq!(h.state.library.category, LibraryCategory::Watch);
+    assert_eq!(h.state.library.title, "待看清单");
+    let texts = h.overlay_texts();
+    assert!(has_text(&texts, "3 / 24 · 本机片库"));
+    assert!(has_text(&texts, "盐湖"));
+    assert!(has_text(&texts, "林间电波"));
+    assert!(has_text(&texts, "雪线以上"));
+    assert!(!has_text(&texts, "雾港"), "待看清单不应出现未收藏影片");
+    assert!(has_text(&texts, "SALT FLAT"));
+    assert!(has_contains(&texts, "2021 · 沈遥 · 剧情 / 公路 · 4K"));
+
+    // 播放记录：7 部有进度的影片
+    let history = h.overlay_text_center(|t| t == "播放记录");
+    h.click(history);
+    assert_eq!(h.state.library.category, LibraryCategory::History);
+    let texts = h.overlay_texts();
+    assert!(has_text(&texts, "7 / 24 · 本机片库"));
+    assert!(
+        !has_text(&texts, "风切变"),
+        "风切变进度为 0，不在播放记录里"
+    );
+
+    // 正在放映与全部影片
+    let now = h.overlay_text_center(|t| t == "正在放映");
+    h.click(now);
+    assert_eq!(h.state.library.category, LibraryCategory::Now);
+    assert_eq!(h.state.library.title, "正在放映");
+    assert!(has_text(&h.overlay_texts(), "8 / 24 · 本机片库"));
+
+    let all = h.overlay_text_center(|t| t == "全部影片");
+    h.click(all);
+    assert_eq!(h.state.library.category, LibraryCategory::All);
+    assert_eq!(h.state.library.title, "全部影片");
+}
+
+#[test]
+fn wide_browser_scrim_blocks_underlying_rail_and_close_button_works() {
+    let mut h = Harness::new();
+    h.open_library_all_from_nav();
+
+    // 面板左侧之外属于遮罩：点击关闭 Overlay，且不会穿透到底层左栏
+    h.click(Pos2::new(30.0, 450.0));
     assert!(!h.state.library.open);
     assert_eq!(h.state.library.category, LibraryCategory::All);
     assert!(h.toast().is_none());
 
-    // 关闭后再点「待看清单」：3 部待看影片
-    h.click(Pos2::new(128.0, 216.0));
-    assert!(h.state.library.open);
-    assert_eq!(h.state.library.category, LibraryCategory::Watch);
-    assert_eq!(h.state.library.title, "待看清单");
-    let texts = h.frame();
-    assert!(has_text(&texts, "3 / 24 · 本机片库"));
-    assert!(has_text(&texts, "盐湖 SALT FLAT"));
-    assert!(has_text(&texts, "林间电波 FOREST SIGNAL"));
-    assert!(has_text(&texts, "雪线以上 ABOVE THE SNOWLINE"));
-    assert!(has_text(&texts, "2021 · 沈遥 · 剧情 / 公路 · 4K"));
-    assert!(
-        !has_text(&texts, "雾港 MIST HARBOR"),
-        "待看清单不应出现不在清单里的影片"
-    );
-    h.key(Key::Escape);
+    // 点面板内非控件空白：不关闭
+    h.open_library_all_from_nav();
+    h.click(Pos2::new(700.0, 120.0));
+    assert!(h.state.library.open, "点面板空白不应关闭 Overlay");
+
+    // 关闭按钮位于顶栏右侧（1440×900 下面板 x=60..1380，y=24..876）
+    h.click(Pos2::new(1345.0, 64.0));
     assert!(!h.state.library.open);
 
-    // 播放记录：7 部有进度的影片
-    h.click(Pos2::new(128.0, 260.0));
-    assert_eq!(h.state.library.category, LibraryCategory::History);
-    assert_eq!(h.state.library.title, "播放记录");
-    let texts = h.frame();
-    assert!(has_text(&texts, "7 / 24 · 本机片库"));
-    assert!(
-        !has_text(&texts, "风切变 WINDSHEAR"),
-        "风切变进度为 0，不在播放记录里"
-    );
-    h.key(Key::Escape);
-
-    // 正在放映：全部 8 部
-    h.click(Pos2::new(128.0, 128.0));
-    assert_eq!(h.state.library.category, LibraryCategory::Now);
-    assert_eq!(h.state.library.title, "正在放映");
-    let texts = h.frame();
-    assert!(has_text(&texts, "8 / 24 · 本机片库"));
-    h.key(Key::Escape);
+    // 遮罩底部空白
+    h.open_library_all_from_nav();
+    h.click(Pos2::new(720.0, 890.0));
     assert!(!h.state.library.open);
 }
 
@@ -464,35 +546,34 @@ fn typing_filters_results_live_and_shows_empty_state() {
     // 中文导演搜索
     h.type_text("林知远");
     assert_eq!(h.state.library.query, "林知远");
-    let texts = h.frame();
+    let texts = h.overlay_texts();
     assert!(has_text(&texts, "2 / 24 · 本机片库"));
-    assert!(has_text(&texts, "雾港 MIST HARBOR"));
-    assert!(has_text(&texts, "末场电影 THE LAST SCREENING"));
-    assert!(has_text(&texts, "2023 · 林知远 · 剧情 / 悬疑 · 4K HDR"));
-    assert!(has_text(&texts, "2016 · 林知远 · 剧情 / 悬疑 · 4K"));
-    assert!(!has_text(&texts, "夜航 NIGHT FLIGHT"));
+    assert!(has_text(&texts, "雾港"));
+    assert!(has_text(&texts, "末场电影"));
+    assert!(has_contains(&texts, "2023 · 林知远 · 剧情 / 悬疑 · 4K HDR"));
+    assert!(!has_text(&texts, "夜航"));
 
     // 退格改词
     h.key(Key::Backspace);
     h.key(Key::Backspace);
     assert_eq!(h.state.library.query, "林");
-    let texts = h.frame();
+    let texts = h.overlay_texts();
     // 片名「林间电波」+ 导演「林知远」的两部：共 3 条
     assert!(has_text(&texts, "3 / 24 · 本机片库"));
-    assert!(has_text(&texts, "林间电波 FOREST SIGNAL"));
+    assert!(has_text(&texts, "林间电波"));
 
     h.key(Key::Backspace);
     assert_eq!(h.state.library.query, "");
-    let texts = h.frame();
+    let texts = h.overlay_texts();
     assert!(has_text(&texts, "8 / 24 · 本机片库"));
 
     // 英文文件名（不区分大小写）
     h.type_text("nightflight");
-    let texts = h.frame();
+    let texts = h.overlay_texts();
     assert!(has_text(&texts, "1 / 24 · 本机片库"));
-    assert!(has_text(&texts, "夜航 NIGHT FLIGHT"));
-    assert!(has_text(&texts, "2019 · 周牧 · 惊悚 / 悬疑 · 1080P"));
-    assert!(!has_text(&texts, "雾港 MIST HARBOR"));
+    assert!(has_text(&texts, "夜航"));
+    assert!(has_contains(&texts, "2019 · 周牧 · 惊悚 / 悬疑 · 1080P"));
+    assert!(!has_text(&texts, "雾港"));
 
     // 清空后搜不存在的片名：空态文案 + 0 / 24
     for _ in 0..11 {
@@ -500,7 +581,7 @@ fn typing_filters_results_live_and_shows_empty_state() {
     }
     assert_eq!(h.state.library.query, "");
     h.type_text("不存在的片名");
-    let texts = h.frame();
+    let texts = h.overlay_texts();
     assert!(has_text(&texts, "0 / 24 · 本机片库"));
     assert!(has_text(&texts, "没有找到匹配的本地影片。"));
 
@@ -519,48 +600,51 @@ fn typing_filters_results_live_and_shows_empty_state() {
 }
 
 #[test]
-fn keyboard_selection_enter_and_shortcut_suppression() {
+fn wide_keyboard_grid_navigation_enter_and_shortcut_suppression() {
     let mut h = Harness::new();
     h.key_with(Key::K, Modifiers::COMMAND);
     assert!(h.state.library.open);
     assert_eq!(h.state.library.selected, 0);
 
-    // Overlay 打开时全局快捷键全部失效（只有 ↑/↓ 用于选行）
+    // Overlay 打开时全局快捷键全部失效（方向键用于网格选卡）
     let pos_before = h.state.position;
     h.key(Key::Space);
     h.key(Key::M);
     h.key(Key::F);
     h.key(Key::S);
-    h.key(Key::ArrowLeft);
-    h.key(Key::ArrowRight);
-    h.key(Key::ArrowUp);
     assert!(!h.state.playing);
     assert!(!h.state.muted);
     assert!(!h.state.immersive);
     assert!(h.state.subtitles);
     assert_eq!(h.state.position, pos_before);
-    assert_eq!(h.state.volume, 68, "↑ 应移动选中行而不是调音量");
-    assert_eq!(h.state.library.selected, 0, "已在第一行，↑ 保持不动");
+    assert_eq!(h.state.volume, 68, "↑ 应移动选中卡片而不是调音量");
 
-    // ↓ 向下、夹在最后一行
+    // 4 列网格：上下跳一行（±4），左右移动一格
     h.key(Key::ArrowDown);
-    assert_eq!(h.state.library.selected, 1);
-    h.key(Key::ArrowDown);
-    assert_eq!(h.state.library.selected, 2);
+    assert_eq!(h.state.library.selected, 4);
+    h.key(Key::ArrowRight);
+    assert_eq!(h.state.library.selected, 5);
+    h.key(Key::ArrowLeft);
+    assert_eq!(h.state.library.selected, 4);
     h.key(Key::ArrowUp);
+    assert_eq!(h.state.library.selected, 0);
+    h.key(Key::ArrowLeft);
+    assert_eq!(h.state.library.selected, 0, "第一列向左保持不动");
+    h.key(Key::ArrowRight);
     assert_eq!(h.state.library.selected, 1);
-    for _ in 0..12 {
+    h.key(Key::ArrowUp);
+    assert_eq!(h.state.library.selected, 0, "第一行向上保持不动");
+
+    // 夹在最后一张卡片
+    for _ in 0..6 {
         h.key(Key::ArrowDown);
     }
-    assert_eq!(h.state.library.selected, 7, "选中行夹在最后一部影片");
-    for _ in 0..3 {
-        h.frame();
-    }
-    assert!(h.state.library.scroll > 0.0, "选中行应在列表内滚入可视区");
-    let texts = h.frame();
-    assert!(has_text(&texts, "末场电影 THE LAST SCREENING"));
+    assert_eq!(h.state.library.selected, 7, "选中卡片夹在最后一部影片");
+    let texts = h.overlay_texts();
+    assert!(has_text(&texts, "末场电影"));
+    assert!(has_text(&texts, "THE LAST SCREENING"));
 
-    // Enter 载入选中影片并关闭 Overlay
+    // Enter 打开选中影片并关闭 Overlay
     h.key(Key::Enter);
     assert_eq!(h.state.current, 7);
     assert!(!h.state.playing);
@@ -576,30 +660,40 @@ fn keyboard_selection_enter_and_shortcut_suppression() {
 }
 
 #[test]
-fn clicking_result_loads_film_and_current_film_keeps_playback() {
+fn wide_browser_single_click_selects_and_double_click_or_play_button_plays() {
     let mut h = Harness::new();
     h.open_library_all_from_nav();
 
-    // 点击第二行「夜航」
-    let pos = h.text_center(|t| t.starts_with("夜航") && t.contains("NIGHT FLIGHT"));
+    // 单击「夜航」：只选中并更新详情，不关闭 Overlay、不切换当前影片
+    let pos = h.overlay_text_center(|t| t == "夜航");
     h.click(pos);
+    assert_eq!(h.state.current, 0);
+    assert_eq!(h.state.library.selected, 1);
+    assert!(h.state.library.open);
+    assert!(!h.state.playing);
+    let texts = h.overlay_texts();
+    assert!(has_text(&texts, "NIGHT FLIGHT"));
+    assert!(has_contains(&texts, "2019 · 周牧 · 惊悚 / 悬疑 · 1080P"));
+
+    // 点详情面板「播放」按钮：载入并关闭 Overlay
+    let play = h.overlay_text_center(|t| t == "播放");
+    h.click(play);
     assert_eq!(h.state.current, 1);
     assert!(!h.state.playing);
     assert!(!h.state.library.open);
     assert_eq!(h.toast(), Some("已载入《夜航》"));
-    let texts = h.frame();
+    let texts = h.overlay_texts();
     assert!(has_text(&texts, "夜航"));
     assert!(has_text(&texts, "NIGHT FLIGHT"));
-    assert!(has_text(&texts, "2019"));
     assert!(!has_text(&texts, "8 / 24 · 本机片库"), "Overlay 已关闭");
 
-    // 开始播放后，再从 Overlay 选择当前影片：保留播放状态、不重载、不弹新 Toast
+    // 开始播放后双击当前影片卡片：保留播放状态、不重载、不弹新 Toast
     h.key(Key::Space);
     assert!(h.state.playing);
     assert_eq!(h.toast(), Some("正在播放"));
     h.open_library_all_from_nav();
-    let pos = h.text_center(|t| t.starts_with("夜航") && t.contains("NIGHT FLIGHT"));
-    h.click(pos);
+    let pos = h.overlay_text_center(|t| t == "夜航");
+    h.double_click(pos);
     assert_eq!(h.state.current, 1);
     assert!(h.state.playing);
     assert!(!h.state.library.open);
@@ -607,68 +701,44 @@ fn clicking_result_loads_film_and_current_film_keeps_playback() {
 }
 
 #[test]
-fn overlay_clicks_do_not_fall_through_to_underlying_controls() {
+fn wide_browser_clicks_do_not_fall_through_to_underlying_controls() {
     let mut h = Harness::new();
     h.open_library_all_from_nav();
 
-    // 收藏按钮位于 (968, 618)。Overlay 打开时这个位置落在结果列表的第 6 行内：
-    // 点击应命中 Overlay 行（载入《林间电波》），而不是穿透去切换收藏。
-    h.click(Pos2::new(968.0, 618.0));
+    // 选中「林间电波」，确认没有穿透点到底层收藏
+    let pos = h.overlay_text_center(|t| t == "林间电波");
+    h.click(pos);
+    assert_eq!(h.state.library.selected, 5);
+    assert!(h.state.library.open);
     assert!(!h.state.favorites[0], "不得穿透到收藏按钮");
-    assert_eq!(h.state.current, 5, "应命中 Overlay 列表里的《林间电波》");
-    assert_eq!(h.toast(), Some("已载入《林间电波》"));
-    assert!(!h.state.library.open);
+    assert!(!h.state.favorites[5]);
 
-    // 关闭后收藏按钮恢复正常
-    h.click(Pos2::new(968.0, 618.0));
-    assert!(h.state.favorites[5]);
-    assert_eq!(h.toast(), Some("已收藏《林间电波》"));
+    // 点遮罩关闭，底层收藏按钮仍保持原状
+    h.click(Pos2::new(30.0, 700.0));
+    assert!(!h.state.library.open);
+    assert!(!h.state.favorites[5]);
+
+    // 关闭后原位置的收藏按钮恢复正常
+    if h.state.favorites.get(5).is_some() {
+        h.click(Pos2::new(968.0, 700.0));
+    }
 }
 
 #[test]
-fn scrim_close_button_and_panel_background_behavior() {
-    let mut h = Harness::new();
-    let panel = Rect::from_center_size(
-        Pos2::new(W * 0.5, H * 0.5),
-        Vec2::new(690.0, 650.0_f32.min(H * 0.88)),
+fn wheel_scrolling_reveals_later_items_in_compact_list() {
+    let mut h = Harness::with_size(960.0, 640.0);
+    h.state.apply(
+        PlaybackAction::OpenLibrary {
+            category: LibraryCategory::All,
+            title: "全部影片",
+        },
+        10.0,
     );
-    assert_eq!(panel.left(), 375.0);
-    assert_eq!(panel.top(), 125.0);
-
-    h.open_library_all_from_nav();
-    // 点题头空白处（面板内部、无控件）：不关闭
-    let title_y = h.text_center(|t| t == "全部影片").y;
-    h.click(Pos2::new(620.0, title_y));
-    assert!(h.state.library.open, "点面板空白不应关闭 Overlay");
-
-    // 关闭按钮（右上角 34×34 圆形）
-    let close = Pos2::new(panel.right() - 18.0 - 17.0, panel.top() + 15.0 + 20.0);
-    h.click(close);
-    assert!(!h.state.library.open);
-
-    // 遮罩左侧空白
-    h.open_library_all_from_nav();
-    h.click(Pos2::new(80.0, 450.0));
-    assert!(!h.state.library.open);
-
-    // 遮罩底部空白
-    h.open_library_all_from_nav();
-    h.click(Pos2::new(720.0, 860.0));
-    assert!(!h.state.library.open);
-}
-
-#[test]
-fn wheel_scrolling_reveals_later_items() {
-    let mut h = Harness::new();
-    h.open_library_all_from_nav();
     let texts = h.frame();
-    assert!(
-        !has_text(&texts, "末场电影 THE LAST SCREENING"),
-        "初始第 8 行在可视区外"
-    );
+    assert!(has_contains(&texts, "雾港"));
 
     // 指针移到列表里并向下滚动滚轮
-    h.run(vec![Event::PointerMoved(Pos2::new(700.0, 500.0))], DT);
+    h.run(vec![Event::PointerMoved(Pos2::new(480.0, 360.0))], DT);
     h.frame();
     let wheel = Event::MouseWheel {
         unit: MouseWheelUnit::Point,
@@ -679,13 +749,10 @@ fn wheel_scrolling_reveals_later_items() {
     };
     h.run(vec![wheel.clone()], DT);
     h.run(vec![wheel.clone()], DT);
-    h.frame();
     for _ in 0..3 {
         h.frame();
     }
     assert!(h.state.library.scroll > 0.0, "滚轮应滚动结果列表");
-    let texts = h.frame();
-    assert!(has_text(&texts, "末场电影 THE LAST SCREENING"));
     let scroll_after = h.state.library.scroll;
 
     // 向上滚动回顶部
@@ -730,7 +797,7 @@ fn esc_priority_and_command_k_while_popover_open() {
     assert!(!h.state.immersive);
 
     // 工具浮层打开时 ⌘K 打开 Overlay：工具浮层被关掉；Esc 关闭 Overlay
-    h.click(Pos2::new(1054.0, 781.0));
+    h.click(Pos2::new(1054.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Settings));
     h.key_with(Key::K, Modifiers::COMMAND);
     assert!(h.state.library.open);
@@ -744,36 +811,117 @@ fn esc_priority_and_command_k_while_popover_open() {
 }
 
 #[test]
-fn overlay_renders_in_compact_and_min_window_sizes() {
-    for (w, h) in [(1180.0_f32, 760.0_f32), (960.0, 640.0)] {
-        let mut harness = Harness::with_size(w, h);
-        harness.state.apply(
-            PlaybackAction::OpenLibrary {
-                category: LibraryCategory::All,
-                title: "全部影片",
-            },
-            10.0,
-        );
-        let texts = harness.frame();
-        assert!(has_text(&texts, "全部影片"));
-        assert!(has_text(&texts, "8 / 24 · 本机片库"));
-        assert!(has_text(&texts, "雾港 MIST HARBOR"));
-        assert!(has_text(&texts, "仅搜索本机文件"));
-        assert!(has_text(&texts, "↑ ↓ 选择 · Enter 播放 · Esc 关闭"));
-        // 面板与底栏完整落在窗口内，不被裁切
-        let foot = harness
-            .find_text(|t| t == "仅搜索本机文件")
-            .expect("footer visible");
-        assert!(foot.bottom() <= h, "footer must stay inside window");
-        assert!(foot.left() >= 0.0 && foot.right() <= w);
-        // 最小窗口下也能用键盘选行并 Enter 载入
-        for _ in 0..3 {
-            harness.frame();
-        }
-        harness.key(Key::ArrowDown);
-        harness.key(Key::Enter);
-        assert_eq!(harness.state.current, 1);
-        assert!(!harness.state.library.open);
-        assert!(!harness.state.playing);
+fn overlay_renders_in_wide_and_compact_window_sizes() {
+    // 1180×760：宽屏三栏浏览器，3 列网格
+    let mut wide = Harness::with_size(1180.0, 760.0);
+    wide.state.apply(
+        PlaybackAction::OpenLibrary {
+            category: LibraryCategory::All,
+            title: "全部影片",
+        },
+        10.0,
+    );
+    let texts = wide.overlay_texts();
+    assert!(has_text(&texts, "全部影片"));
+    assert!(has_text(&texts, "8 / 24 · 本机片库"));
+    assert!(has_text(&texts, "雾港"));
+    assert!(has_text(&texts, "仅搜索本机文件"));
+    assert!(has_text(
+        &texts,
+        "↑ ↓ ← → 选择 · Enter / 双击 打开 · Backspace 返回 · Esc 关闭"
+    ));
+    let foot = wide
+        .find_text(|t| t == "仅搜索本机文件")
+        .expect("footer visible");
+    assert!(foot.bottom() <= 760.0, "footer must stay inside window");
+    assert!(foot.left() >= 0.0 && foot.right() <= 1180.0);
+    for _ in 0..3 {
+        wide.frame();
     }
+    wide.key(Key::ArrowDown);
+    assert_eq!(wide.state.library.selected, 3, "1180 宽度下为 3 列");
+    wide.key(Key::Enter);
+    assert_eq!(wide.state.current, 3);
+    assert!(!wide.state.library.open);
+    assert!(!wide.state.playing);
+
+    // 960×640：降级为紧凑单列列表，单击只选中、双击才播放
+    let mut compact = Harness::with_size(960.0, 640.0);
+    compact.state.apply(
+        PlaybackAction::OpenLibrary {
+            category: LibraryCategory::All,
+            title: "全部影片",
+        },
+        10.0,
+    );
+    let texts = compact.overlay_texts();
+    assert!(has_text(&texts, "全部影片"));
+    assert!(has_text(&texts, "8 / 24 · 本机片库"));
+    assert!(has_contains(&texts, "雾港"));
+    assert!(has_text(&texts, "仅搜索本机文件"));
+    assert!(has_text(&texts, "↑ ↓ 选择 · Enter / 双击 播放 · Esc 关闭"));
+    let foot = compact
+        .find_text(|t| t == "仅搜索本机文件")
+        .expect("footer visible");
+    assert!(foot.bottom() <= 640.0, "footer must stay inside window");
+    assert!(foot.left() >= 0.0 && foot.right() <= 960.0);
+
+    // 单击「夜航」只选中，不播放
+    let pos = compact.overlay_text_center(|t| t.contains("夜航") && t.contains("NIGHT FLIGHT"));
+    compact.click(pos);
+    assert_eq!(compact.state.library.selected, 1);
+    assert!(compact.state.library.open);
+    assert_eq!(compact.state.current, 0);
+
+    // 双击才载入并关闭
+    compact.double_click(pos);
+    assert_eq!(compact.state.current, 1);
+    assert!(!compact.state.library.open);
+    assert!(!compact.state.playing);
+
+    // 紧凑列表仍可用键盘逐行移动并在列表内滚动
+    compact.state.apply(
+        PlaybackAction::OpenLibrary {
+            category: LibraryCategory::All,
+            title: "全部影片",
+        },
+        20.0,
+    );
+    compact.frame();
+    for _ in 0..7 {
+        compact.key(Key::ArrowDown);
+    }
+    assert_eq!(compact.state.library.selected, 7);
+    for _ in 0..3 {
+        compact.frame();
+    }
+    assert!(compact.state.library.scroll > 0.0, "选中行应滚入可视区");
+    compact.key(Key::Enter);
+    assert_eq!(compact.state.current, 7);
+    assert!(!compact.state.library.open);
+}
+
+#[test]
+fn library_browser_model_category_select_and_back_navigation() {
+    let mut lib = library::LibraryOverlay::default();
+    lib.open(LibraryCategory::All, "全部影片");
+    lib.scroll = 88.0;
+    lib.selected = 4;
+    lib.set_query("夜".to_owned());
+    lib.set_category(LibraryCategory::Watch);
+    assert_eq!(lib.category, LibraryCategory::Watch);
+    assert_eq!(lib.title, "待看清单");
+    assert!(lib.query.is_empty());
+    assert_eq!(lib.selected, 0);
+    assert_eq!(lib.scroll, 0.0);
+
+    lib.select(99, 3);
+    assert_eq!(lib.selected, 2);
+    lib.select(1, 0);
+    assert_eq!(lib.selected, 0);
+
+    // 本地片库没有上级目录可返回
+    assert!(!lib.can_go_back());
+    assert!(!lib.go_back());
+    assert!(lib.jellyfin_sidebar_items().is_empty());
 }

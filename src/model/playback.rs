@@ -6,16 +6,114 @@
 use serde::{Deserialize, Serialize};
 
 use super::config::{AppConfig, CONFIG_VERSION};
+use super::danmaku::{DanmakuKind, DanmakuState};
 use super::film::{self, chapter_at, format_clock, Chapter, Film, AUDIO_PLACEHOLDER};
 use super::jellyfin::{self, JellyfinStatus};
-use super::library::{LibraryCategory, LibraryEntry, LibraryOverlay};
+use super::library::{
+    BiliBrowse, BiliTab, DouyinBrowse, DouyinTab, LibraryCategory, LibraryEntry, LibraryOverlay,
+};
 use super::plugin::{self, SourceId};
+use crate::media::bilibili::{BiliBrowsePage, BiliFeedRequest};
+use crate::media::douyin::{DouyinBrowsePage, DouyinFeedRequest};
 use crate::media::jellyfin::{normalize_server_url, JellyfinAuthMode, ServerKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SideTab {
     Queue,
     Info,
+}
+
+/// 放映队列对应的分页浏览上下文：队列播到末尾时可继续拉取下一页。
+#[derive(Clone, Debug)]
+pub enum QueueFeed {
+    Bilibili { browse: BiliBrowse, query: String },
+    Douyin { browse: DouyinBrowse, query: String },
+}
+
+impl QueueFeed {
+    pub fn source(&self) -> SourceId {
+        match self {
+            Self::Bilibili { .. } => SourceId::Bilibili,
+            Self::Douyin { .. } => SourceId::Douyin,
+        }
+    }
+
+    pub fn bili_next_request(&mut self) -> Option<BiliFeedRequest> {
+        let Self::Bilibili { browse, query } = self else {
+            return None;
+        };
+        browse.request_more();
+        let (request, _) = browse.next_request(query)?;
+        browse.mark_loading(&request);
+        Some(request)
+    }
+
+    pub fn bili_is_loading(&self) -> bool {
+        match self {
+            Self::Bilibili { browse, query } => browse.is_loading(query),
+            Self::Douyin { .. } => false,
+        }
+    }
+
+    pub fn douyin_next_request(&mut self) -> Option<DouyinFeedRequest> {
+        let Self::Douyin { browse, query } = self else {
+            return None;
+        };
+        browse.request_more();
+        let (request, _) = browse.next_request(query)?;
+        browse.mark_loading(&request);
+        Some(request)
+    }
+
+    pub fn douyin_is_loading(&self) -> bool {
+        match self {
+            Self::Douyin { browse, query } => browse.is_loading(query),
+            Self::Bilibili { .. } => false,
+        }
+    }
+
+    pub fn commit_bili_page(
+        &mut self,
+        request: &BiliFeedRequest,
+        page: &BiliBrowsePage,
+    ) -> Option<Vec<Film>> {
+        let Self::Bilibili { browse, query } = self else {
+            return None;
+        };
+        browse.commit_page(request, page);
+        Some(browse.current_films(query))
+    }
+
+    pub fn fail_bili(&mut self, request: &BiliFeedRequest, message: String) {
+        if let Self::Bilibili { browse, .. } = self {
+            browse.fail(request, message);
+        }
+    }
+
+    pub fn commit_douyin_page(
+        &mut self,
+        request: &DouyinFeedRequest,
+        page: &DouyinBrowsePage,
+    ) -> Option<Vec<Film>> {
+        let Self::Douyin { browse, query } = self else {
+            return None;
+        };
+        browse.commit_page(request, page);
+        Some(browse.current_films(query))
+    }
+
+    pub fn fail_douyin(&mut self, request: &DouyinFeedRequest, message: String) {
+        if let Self::Douyin { browse, .. } = self {
+            browse.fail(request, message);
+        }
+    }
+
+    pub fn cancel_loading(&mut self) {
+        match self {
+            Self::Bilibili { browse, .. } => browse.cancel_loading(),
+            Self::Douyin { browse, .. } => browse.cancel_loading(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -358,6 +456,226 @@ impl BilibiliDialog {
     }
 }
 
+/// 抖音 Cookie 登录模态（叠加在插件面板之上）。Cookie 只由应用层写入独立凭据文件。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DouyinDialog {
+    /// 用户粘贴的浏览器 Cookie 原文（提交成功后清空，不留在界面状态里）。
+    pub cookie: String,
+    pub busy: bool,
+    pub logged_in: bool,
+    pub message: Option<JellyfinFormMessage>,
+    pub focus: bool,
+}
+
+impl DouyinDialog {
+    pub fn from_runtime() -> Self {
+        match crate::model::douyin::status() {
+            crate::model::douyin::DouyinStatus::LoggedIn { uid, nickname } => Self {
+                cookie: String::new(),
+                busy: false,
+                logged_in: true,
+                message: Some(JellyfinFormMessage::success(if uid.is_empty() {
+                    format!("已登录 · {nickname}")
+                } else {
+                    format!("已登录 · {nickname}（UID {uid}）")
+                })),
+                focus: false,
+            },
+            crate::model::douyin::DouyinStatus::Expired { nickname } => Self {
+                cookie: String::new(),
+                busy: false,
+                logged_in: false,
+                message: Some(JellyfinFormMessage::error(format!(
+                    "登录已过期（{nickname}），请重新粘贴 Cookie"
+                ))),
+                focus: true,
+            },
+            crate::model::douyin::DouyinStatus::Unconfigured => Self {
+                cookie: String::new(),
+                busy: false,
+                logged_in: false,
+                message: Some(JellyfinFormMessage::info(
+                    "推荐与弹幕匿名可用；搜索、历史、收藏与进度同步需要登录 Cookie",
+                )),
+                focus: true,
+            },
+        }
+    }
+}
+
+/// SMB 共享配置表单里的输入框。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SmbField {
+    Name,
+    Host,
+    Share,
+    Path,
+    Username,
+    Password,
+}
+
+impl SmbField {
+    pub const ALL: [Self; 6] = [
+        Self::Name,
+        Self::Host,
+        Self::Share,
+        Self::Path,
+        Self::Username,
+        Self::Password,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Name => 0,
+            Self::Host => 1,
+            Self::Share => 2,
+            Self::Path => 3,
+            Self::Username => 4,
+            Self::Password => 5,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "显示名称",
+            Self::Host => "主机地址",
+            Self::Share => "共享名",
+            Self::Path => "子目录",
+            Self::Username => "用户名",
+            Self::Password => "密码",
+        }
+    }
+
+    pub const fn placeholder(self) -> &'static str {
+        match self {
+            Self::Name => "客厅 NAS（可选）",
+            Self::Host => "192.168.1.20 或 nas.local",
+            Self::Share => "video",
+            Self::Path => "movies（可选）",
+            Self::Username => "留空为访客",
+            Self::Password => "SMB 密码（可选）",
+        }
+    }
+}
+
+/// SMB / 局域网共享管理模态：上方列表管理多个共享项，下方表单添加或编辑当前共享。
+/// 密码只存在于内存草稿中，提交时由应用层写入独立凭据文件，不回填、不写入 state.json。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmbDialog {
+    /// 正在编辑已有共享项时为其 id；`None` 表示新增。
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub host: String,
+    pub share: String,
+    pub path: String,
+    pub username: String,
+    pub password: String,
+    pub busy: bool,
+    pub message: Option<JellyfinFormMessage>,
+    pub focus: Option<SmbField>,
+    /// 共享列表滚动起始项。
+    pub list_offset: usize,
+}
+
+impl SmbDialog {
+    /// 打开共享管理（默认停留在新增表单）。
+    pub fn from_runtime() -> Self {
+        let message = match crate::model::smb::status() {
+            crate::model::smb::SmbStatus::Ready {
+                shares,
+                films,
+                failed,
+            } => {
+                if failed > 0 {
+                    Some(JellyfinFormMessage::info(format!(
+                        "已连接 {shares} 个共享 · {films} 部影片 · {failed} 个失败"
+                    )))
+                } else {
+                    Some(JellyfinFormMessage::success(format!(
+                        "已连接 · {shares} 个共享 · {films} 部影片"
+                    )))
+                }
+            }
+            crate::model::smb::SmbStatus::Scanning => {
+                Some(JellyfinFormMessage::info("正在连接共享并扫描影片…"))
+            }
+            crate::model::smb::SmbStatus::Failed { message } => {
+                Some(JellyfinFormMessage::error(message))
+            }
+            _ => Some(JellyfinFormMessage::info(
+                "可添加多个局域网 SMB 设备或共享文件夹；保存后自动挂载并扫描",
+            )),
+        };
+        Self {
+            editing_id: None,
+            name: String::new(),
+            host: String::new(),
+            share: String::new(),
+            path: String::new(),
+            username: String::new(),
+            password: String::new(),
+            busy: matches!(
+                crate::model::smb::status(),
+                crate::model::smb::SmbStatus::Scanning
+            ),
+            message,
+            focus: Some(SmbField::Host),
+            list_offset: 0,
+        }
+    }
+
+    /// 编辑已有共享项（密码不回填）。
+    pub fn edit(share: &crate::model::smb::SmbShare) -> Self {
+        Self {
+            editing_id: Some(share.id.clone()),
+            name: share.name.clone(),
+            host: share.host.clone(),
+            share: share.share.clone(),
+            path: share.path.clone(),
+            username: share.username.clone(),
+            password: String::new(),
+            busy: false,
+            message: Some(JellyfinFormMessage::info(
+                "如不修改密码请留空，将沿用已保存的密码",
+            )),
+            focus: Some(SmbField::Name),
+            list_offset: 0,
+        }
+    }
+
+    /// 表单里密码框的占位文案（编辑时提示沿用已保存密码）。
+    pub fn password_placeholder(&self) -> &'static str {
+        if self.editing_id.is_some() {
+            "留空保持已保存的密码"
+        } else {
+            SmbField::Password.placeholder()
+        }
+    }
+
+    pub fn submit_label(&self) -> &'static str {
+        if self.busy {
+            "正在连接…"
+        } else if self.editing_id.is_some() {
+            "保存并重新扫描"
+        } else {
+            "保存并扫描"
+        }
+    }
+
+    /// 用当前草稿与给定 id 构造已校验的共享项。
+    pub fn draft_share(&self, id: String) -> Result<crate::model::smb::SmbShare, String> {
+        crate::model::smb::SmbShare {
+            id,
+            name: self.name.trim().to_owned(),
+            host: self.host.trim().to_owned(),
+            share: self.share.trim().to_owned(),
+            path: self.path.trim().to_owned(),
+            username: self.username.trim().to_owned(),
+        }
+        .validated()
+    }
+}
+
 /// 一次用户动作。UI 绘制时采集，帧末统一应用，避免绘制中途改状态导致同一帧前后不一致。
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaybackAction {
@@ -373,6 +691,14 @@ pub enum PlaybackAction {
     SetVolume(u8),
     ToggleMute,
     ToggleSubtitles,
+    /// 打开 / 关闭弹幕显示（当前影片已加载的弹幕冻结在当前时间点）。
+    ToggleDanmaku,
+    /// 调整弹幕不透明度（20–100）。
+    SetDanmakuOpacity(u8),
+    /// 切换弹幕字号档位（0 小 / 1 标准 / 2 大）。
+    SetDanmakuFontSize(u8),
+    /// 开关某类弹幕（滚动 / 顶部 / 底部）。
+    ToggleDanmakuKind(DanmakuKind),
     NextRate,
     /// 打开/收起工具浮层；再次触发同一个浮层会收起。
     TogglePopover(Popover),
@@ -394,14 +720,23 @@ pub enum PlaybackAction {
         title: &'static str,
     },
     CloseLibrary,
+    /// 片库浏览器左侧切换本地片库分类。
+    SetLibraryCategory(LibraryCategory),
     /// 搜索框文本变化。
     SetLibraryQuery(String),
-    /// 键盘 ↑/↓ 移动 Overlay 选中行。
+    /// 键盘 / 单击选中某张卡片（只更新详情，不立即播放）。
+    SelectLibraryEntry(usize),
+    /// 返回片库上一级（媒体服务器目录或 B 站分区）。
+    LibraryBack,
+    /// 键盘移动 Overlay 选中项。
     MoveLibrarySelection(i32),
     /// 载入 Overlay 选中的影片并关闭 Overlay（`usize` 为 `FILMS` 下标）。
     PlayLibraryFilm(usize),
-    /// 激活 Overlay 当前列表的一行：影片直接播放，Jellyfin 文件夹/剧集/合集进入下一级。
+    /// 激活 Overlay 当前列表的一行：影片直接播放，媒体库文件夹/剧集/合集进入下一级。
     ActivateLibraryEntry(usize),
+    SetBiliTab(BiliTab),
+    BiliBack,
+    BiliRetry,
     /// 通过面包屑跳转到指定 Jellyfin 片库路径（空路径回到媒体库根）。
     SetLibraryPath(Vec<String>),
     /// Overlay 列表滚动偏移（像素）。
@@ -443,6 +778,44 @@ pub enum PlaybackAction {
     SyncBilibiliLibrary,
     /// 退出 Bilibili 登录并清除本地凭据、缓存与片库。
     ClearBilibiliLogin,
+    /// 关闭抖音 Cookie 对话框。
+    CloseDouyinDialog,
+    /// 修改抖音 Cookie 输入内容。
+    SetDouyinCookie(String),
+    /// 抖音 Cookie 输入框首帧聚焦已完成。
+    FocusDouyinDone,
+    /// 提交并验证抖音 Cookie（由应用层发起后台校验）。
+    SubmitDouyinCookie,
+    /// 退出抖音登录并清除本地凭据。
+    ClearDouyinLogin,
+    /// 切换抖音 Overlay 顶部标签（推荐 / 历史 / 收藏）。
+    SetDouyinTab(DouyinTab),
+    /// 重试抖音列表加载。
+    DouyinRetry,
+    /// 关闭 SMB / 局域网共享管理对话框。
+    CloseSmbDialog,
+    /// 修改 SMB 表单某个输入框。
+    SetSmbField(SmbField, String),
+    /// SMB 表单首帧聚焦已完成。
+    FocusSmbFieldDone,
+    /// 切换 SMB 表单为「新增共享」。
+    NewSmbShare,
+    /// 编辑指定 id 的 SMB 共享项。
+    EditSmbShare(String),
+    /// 删除指定 id 的 SMB 共享项。
+    DeleteSmbShare(String),
+    /// 重新连接已配置的 SMB 共享并扫描。
+    RescanSmbShares,
+    /// 提交 SMB 共享表单（校验并写入运行时配置，由应用层保存凭据并发起扫描）。
+    SubmitSmbShare,
+    /// 滚动 SMB 共享列表（相对条数）。
+    ScrollSmbList(i32),
+    /// 片库浏览器按 SMB 共享筛选（None 表示全部共享）。
+    SetSmbShareFilter(Option<String>),
+    /// 点击播放器下方合集栏里的某一集（按影片 id）。
+    PlayCollectionFilm(String),
+    /// 横向合集栏滚动偏移（像素）。
+    SetCollectionScroll(f32),
 }
 
 #[derive(Clone, Debug)]
@@ -453,9 +826,13 @@ pub struct PlaybackState {
     /// 每部影片各自记住的播放位置；切换影片时先存后取，对应参考稿的 `f.progress`。
     pub positions: Vec<f64>,
     pub playing: bool,
+    /// 真实视频正在打开、解析直链或缓冲等待画面时置 true，界面在放映舞台显示 loading。
+    pub video_loading: bool,
     pub volume: u8,
     pub muted: bool,
     pub subtitles: bool,
+    /// Bilibili 弹幕加载与显示状态（按当前影片归属）。
+    pub danmaku: DanmakuState,
     pub rate_index: usize,
     pub side_tab: SideTab,
     pub audio_track: usize,
@@ -477,6 +854,14 @@ pub struct PlaybackState {
     pub page_scroll: f32,
     /// 窄屏队列列表（限高 420）的滚动偏移。
     pub queue_scroll: f32,
+    /// 显式放映队列（按影片 id 顺序；用于 Bilibili / 抖音分类、搜索、合集等无目录来源）。
+    pub queue_ids: Option<Vec<String>>,
+    /// 显式队列对应的分页浏览上下文；播到末尾时据此自动加载下一页。
+    pub queue_feed: Option<QueueFeed>,
+    /// 播放器下方横向合集栏的滚动偏移。
+    pub collection_scroll: f32,
+    /// 当前 Bilibili 视频所属合集（由播放解析缓存在应用层同步到这里）。
+    pub collection: Option<super::collection::CollectionView>,
     /// 「片库插件」管理面板是否打开（模态）。
     pub plugins_open: bool,
     /// 插件面板底部当前展开的接入说明所属来源。
@@ -485,6 +870,10 @@ pub struct PlaybackState {
     pub jellyfin_dialog: Option<JellyfinDialog>,
     /// Bilibili 扫码登录对话框（模态，叠加在插件面板之上，P5）。
     pub bilibili_dialog: Option<BilibiliDialog>,
+    /// 抖音 Cookie 登录对话框（模态，叠加在插件面板之上，P8）。
+    pub douyin_dialog: Option<DouyinDialog>,
+    /// SMB / 局域网共享管理对话框（模态，叠加在插件面板之上）。
+    pub smb_dialog: Option<SmbDialog>,
     pub toast: Option<Toast>,
 }
 
@@ -504,9 +893,11 @@ impl Default for PlaybackState {
             position: positions.first().copied().unwrap_or(0.0),
             positions,
             playing: false,
+            video_loading: false,
             volume: 68,
             muted: false,
             subtitles: true,
+            danmaku: DanmakuState::default(),
             rate_index: 0,
             side_tab: SideTab::Queue,
             audio_track: 0,
@@ -522,10 +913,16 @@ impl Default for PlaybackState {
             library: LibraryOverlay::default(),
             page_scroll: 0.0,
             queue_scroll: 0.0,
+            queue_ids: None,
+            queue_feed: None,
+            collection_scroll: 0.0,
+            collection: None,
             plugins_open: false,
             plugin_hint: None,
             jellyfin_dialog: None,
             bilibili_dialog: None,
+            douyin_dialog: None,
+            smb_dialog: None,
             toast: None,
         }
     }
@@ -544,6 +941,7 @@ impl PlaybackState {
     /// 把持久化配置里的用户偏好与按影片数据应用到当前片库（不改来源注册表）。
     pub fn apply_saved(&mut self, cfg: &AppConfig) {
         self.settings = cfg.settings.clone();
+        self.danmaku.settings = cfg.danmaku.normalized();
         self.volume = cfg.volume.min(100);
         self.muted = cfg.muted;
         self.rate_index = cfg.rate_index.min(RATES.len() - 1);
@@ -567,12 +965,16 @@ impl PlaybackState {
             .iter()
             .map(|f| cfg.bookmarks.get(f.id).copied().unwrap_or(0))
             .collect();
-        self.current = cfg
+        let current = cfg
             .current_film
             .as_deref()
             .and_then(|id| films.iter().position(|f| f.id == id))
-            .unwrap_or(0)
-            .min(films.len() - 1);
+            .unwrap_or(0);
+        self.current = if films.is_empty() {
+            0
+        } else {
+            current.min(films.len() - 1)
+        };
         self.position = self.positions.get(self.current).copied().unwrap_or(0.0);
     }
 
@@ -621,12 +1023,18 @@ impl PlaybackState {
             jellyfin: jellyfin::prefs(),
             emby: jellyfin::prefs_for(ServerKind::Emby),
             bilibili: crate::model::bilibili::prefs(),
+            douyin: crate::model::douyin::prefs(),
+            danmaku: self.danmaku.settings,
+            smb: crate::model::smb::prefs(),
         }
     }
 
     pub fn film(&self) -> &'static Film {
         let films = film::library();
-        &films[self.current.min(films.len().saturating_sub(1))]
+        if films.is_empty() {
+            return &film::FILMS[0];
+        }
+        &films[self.current.min(films.len() - 1)]
     }
 
     pub fn film_count(&self) -> usize {
@@ -665,6 +1073,10 @@ impl PlaybackState {
         self.library.close();
         self.page_scroll = 0.0;
         self.queue_scroll = 0.0;
+        self.queue_ids = None;
+        self.queue_feed = None;
+        self.collection_scroll = 0.0;
+        self.collection = None;
     }
 
     pub fn duration(&self) -> f64 {
@@ -841,7 +1253,163 @@ impl PlaybackState {
         self.sync_position();
     }
 
-    /// 放映队列：只包含当前影片所在目录 / Jellyfin 文件夹里的影片（当前片库中的全局下标）。
+    /// 确保 per-film 状态数组与当前运行期片库等长（追加浏览影片后扩展）。
+    fn ensure_runtime_capacity(&mut self) {
+        let films = film::library();
+        let len = films.len();
+        if self.positions.len() < len {
+            for film in &films[self.positions.len()..] {
+                self.positions.push(film.progress as f64);
+                self.favorites.push(false);
+                self.bookmarks.push(0);
+            }
+        }
+        self.positions.truncate(len);
+        self.favorites.truncate(len);
+        self.bookmarks.truncate(len);
+        if len > 0 && self.current >= len {
+            self.current = len - 1;
+            self.position = self.positions.get(self.current).copied().unwrap_or(0.0);
+        }
+    }
+
+    /// 把浏览列表影片追加进当前来源运行期片库（不重置应用记忆的播放位置等字段）。
+    fn append_runtime_films(&mut self, source: SourceId, films: &[Film]) {
+        let mut library = film::library().to_vec();
+        let mut changed = false;
+        for film in films {
+            if !library.iter().any(|item| item.id == film.id) {
+                library.push(*film);
+                changed = true;
+            }
+        }
+        if changed {
+            if source.is_local() {
+                film::install_library(library);
+            } else {
+                film::install_source_library(source, library);
+            }
+        }
+        self.ensure_runtime_capacity();
+    }
+
+    /// 用当前浏览列表建立显式放映队列；`feed` 保存分页上下文供播到末尾时继续加载。
+    pub fn install_browse_queue(
+        &mut self,
+        source: SourceId,
+        films: &[Film],
+        feed: Option<QueueFeed>,
+    ) {
+        self.append_runtime_films(source, films);
+        let mut ids: Vec<String> = Vec::new();
+        for film in films {
+            if !ids.iter().any(|id| id == film.id) {
+                ids.push(film.id.to_owned());
+            }
+        }
+        self.queue_ids = Some(ids);
+        self.queue_feed = feed;
+        self.collection_scroll = 0.0;
+    }
+
+    /// 把分页加载回来的新列表追加进运行期片库与显式队列（按 id 去重）。
+    fn extend_browse_queue(&mut self, source: SourceId, films: &[Film]) {
+        self.append_runtime_films(source, films);
+        let Some(ids) = self.queue_ids.as_mut() else {
+            return;
+        };
+        for film in films {
+            if !ids.iter().any(|id| id == film.id) {
+                ids.push(film.id.to_owned());
+            }
+        }
+    }
+
+    /// 当前显式队列里的下一部（不循环）；用于自然播完后的自动连播。
+    pub fn next_queue_index(&self) -> Option<usize> {
+        let queue = self.queue_indices();
+        let pos = queue.iter().position(|index| *index == self.current)?;
+        queue.get(pos + 1).copied()
+    }
+
+    /// 当前队列是否来自仍可分页的浏览列表（Bilibili / 抖音）。
+    pub fn queue_feed_source(&self) -> Option<SourceId> {
+        self.queue_feed.as_ref().map(QueueFeed::source)
+    }
+
+    pub fn queue_request_bili_more(&mut self) -> Option<BiliFeedRequest> {
+        self.queue_feed.as_mut()?.bili_next_request()
+    }
+
+    pub fn queue_bili_loading(&self) -> bool {
+        self.queue_feed
+            .as_ref()
+            .is_some_and(QueueFeed::bili_is_loading)
+    }
+
+    pub fn queue_commit_bili_page(
+        &mut self,
+        request: &BiliFeedRequest,
+        page: &BiliBrowsePage,
+    ) -> bool {
+        let films = self
+            .queue_feed
+            .as_mut()
+            .and_then(|feed| feed.commit_bili_page(request, page));
+        if let Some(films) = films {
+            self.extend_browse_queue(SourceId::Bilibili, &films);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_queue_feed_loading(&mut self) {
+        if let Some(feed) = self.queue_feed.as_mut() {
+            feed.cancel_loading();
+        }
+    }
+
+    pub fn queue_fail_bili(&mut self, request: &BiliFeedRequest, message: String) {
+        if let Some(feed) = self.queue_feed.as_mut() {
+            feed.fail_bili(request, message);
+        }
+    }
+
+    pub fn queue_request_douyin_more(&mut self) -> Option<DouyinFeedRequest> {
+        self.queue_feed.as_mut()?.douyin_next_request()
+    }
+
+    pub fn queue_douyin_loading(&self) -> bool {
+        self.queue_feed
+            .as_ref()
+            .is_some_and(QueueFeed::douyin_is_loading)
+    }
+
+    pub fn queue_commit_douyin_page(
+        &mut self,
+        request: &DouyinFeedRequest,
+        page: &DouyinBrowsePage,
+    ) -> bool {
+        let films = self
+            .queue_feed
+            .as_mut()
+            .and_then(|feed| feed.commit_douyin_page(request, page));
+        if let Some(films) = films {
+            self.extend_browse_queue(SourceId::Douyin, &films);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn queue_fail_douyin(&mut self, request: &DouyinFeedRequest, message: String) {
+        if let Some(feed) = self.queue_feed.as_mut() {
+            feed.fail_douyin(request, message);
+        }
+    }
+
+    /// 放映队列：显式浏览列表优先；否则只包含当前影片所在目录 / Jellyfin 文件夹里的影片（当前片库中的全局下标）。
     /// 本地影片按文件系统父目录分组；Jellyfin 按媒体树同一父节点分组；网络单流退化为仅当前影片。
     pub fn queue_indices(&self) -> Vec<usize> {
         let films = film::library();
@@ -852,6 +1420,21 @@ impl PlaybackState {
         let Some(current) = films.get(current_index) else {
             return Vec::new();
         };
+        if let Some(ids) = &self.queue_ids {
+            if ids.iter().any(|id| id == current.id) {
+                let mut queue = Vec::new();
+                for id in ids {
+                    if let Some(index) = films.iter().position(|item| item.id == id.as_str()) {
+                        if !queue.contains(&index) {
+                            queue.push(index);
+                        }
+                    }
+                }
+                if !queue.is_empty() {
+                    return queue;
+                }
+            }
+        }
         if film::active_source().server_kind().is_some() {
             if let Some(ids) = jellyfin::sibling_film_ids(current.id) {
                 let queue: Vec<usize> = films
@@ -1017,6 +1600,34 @@ impl PlaybackState {
                 };
                 self.show_toast(msg, now);
             }
+            PlaybackAction::ToggleDanmaku => {
+                self.danmaku.enabled = !self.danmaku.enabled;
+                let msg = if self.danmaku.enabled {
+                    "弹幕已开启"
+                } else {
+                    "弹幕已关闭"
+                };
+                self.show_toast(msg, now);
+            }
+            PlaybackAction::SetDanmakuOpacity(opacity) => {
+                self.danmaku.settings.opacity =
+                    opacity.clamp(crate::model::danmaku::DANMAKU_OPACITY_MIN, 100);
+            }
+            PlaybackAction::SetDanmakuFontSize(index) => {
+                self.danmaku.settings.font_size = index.min(2);
+                let label = self.danmaku.settings.font_label();
+                self.show_toast(format!("弹幕字号：{label}"), now);
+            }
+            PlaybackAction::ToggleDanmakuKind(kind) => {
+                let next = !self.danmaku.settings.allows_kind(kind);
+                self.danmaku.settings.set_kind(kind, next);
+                let msg = if next {
+                    format!("{}：已显示", kind.label())
+                } else {
+                    format!("{}：已隐藏", kind.label())
+                };
+                self.show_toast(msg, now);
+            }
             PlaybackAction::NextRate => {
                 self.next_rate();
                 let label = self.rate_label();
@@ -1086,9 +1697,9 @@ impl PlaybackState {
             PlaybackAction::ToggleImmersive => {
                 self.immersive = !self.immersive;
                 let msg = if self.immersive {
-                    "已进入沉浸模式"
+                    "已进入全屏播放"
                 } else {
-                    "已退出沉浸模式"
+                    "已退出全屏播放"
                 };
                 self.show_toast(msg, now);
             }
@@ -1105,6 +1716,16 @@ impl PlaybackState {
             PlaybackAction::SetLibraryQuery(query) => {
                 self.library.set_query(query);
             }
+            PlaybackAction::SetLibraryCategory(category) => {
+                self.library.set_category(category);
+            }
+            PlaybackAction::SelectLibraryEntry(index) => {
+                let count = self.library.entries().len();
+                self.library.select(index, count);
+            }
+            PlaybackAction::LibraryBack => {
+                self.library.go_back();
+            }
             PlaybackAction::MoveLibrarySelection(delta) => {
                 let count = self.library.entries().len();
                 self.library.move_selection(delta, count);
@@ -1114,15 +1735,93 @@ impl PlaybackState {
                 match entries.get(index) {
                     Some(LibraryEntry::Folder { id, .. }) => self.library.navigate_into(id.clone()),
                     Some(LibraryEntry::Film(film)) => {
+                        let source = film::active_source();
+                        if matches!(source, SourceId::Bilibili | SourceId::Douyin) {
+                            let films: Vec<Film> = entries
+                                .iter()
+                                .filter_map(|entry| match entry {
+                                    LibraryEntry::Film(item) => Some(**item),
+                                    _ => None,
+                                })
+                                .collect();
+                            let films = if films.iter().any(|item| item.id == film.id) {
+                                films
+                            } else {
+                                vec![**film]
+                            };
+                            let query = self.library.query.trim().to_owned();
+                            let feed = if source == SourceId::Bilibili {
+                                let has_feed =
+                                    !query.is_empty() || self.library.bili.tab != BiliTab::Library;
+                                has_feed.then(|| QueueFeed::Bilibili {
+                                    browse: self.library.bili.clone(),
+                                    query: query.clone(),
+                                })
+                            } else {
+                                Some(QueueFeed::Douyin {
+                                    browse: self.library.douyin.clone(),
+                                    query,
+                                })
+                            };
+                            self.install_browse_queue(source, &films, feed);
+                        }
                         if let Some(film_index) = super::library::index_of(film) {
                             self.apply(PlaybackAction::PlayLibraryFilm(film_index), now);
                         }
                     }
+                    Some(LibraryEntry::BiliCategory { rid, name }) => {
+                        self.library.bili.select_category(*rid, name.clone());
+                        self.library.selected = 0;
+                        self.library.scroll = 0.0;
+                        self.library.reveal = false;
+                    }
+                    Some(LibraryEntry::BiliMore) => {
+                        if self.library.douyin_mode() {
+                            self.library.douyin.request_more();
+                        } else {
+                            self.library.bili.request_more();
+                        }
+                    }
+                    Some(LibraryEntry::BiliStatus { retry: true, .. }) => {
+                        if self.library.douyin_mode() {
+                            self.library.douyin.retry();
+                        } else {
+                            self.library.bili.retry();
+                        }
+                    }
+                    Some(LibraryEntry::BiliStatus { retry: false, .. }) => {}
                     None => {}
                 }
             }
+            PlaybackAction::SetBiliTab(tab) => {
+                self.library.bili.set_tab(tab);
+                self.library.selected = 0;
+                self.library.scroll = 0.0;
+                self.library.reveal = false;
+            }
+            PlaybackAction::BiliBack => {
+                self.library.bili.back_to_categories();
+                self.library.selected = 0;
+                self.library.scroll = 0.0;
+                self.library.reveal = false;
+            }
+            PlaybackAction::BiliRetry => {
+                self.library.bili.retry();
+            }
+            PlaybackAction::SetDouyinTab(tab) => {
+                self.library.douyin.set_tab(tab);
+                self.library.selected = 0;
+                self.library.scroll = 0.0;
+                self.library.reveal = false;
+            }
+            PlaybackAction::DouyinRetry => {
+                self.library.douyin.retry();
+            }
             PlaybackAction::SetLibraryPath(path) => {
                 self.library.set_path(path);
+            }
+            PlaybackAction::SetSmbShareFilter(share) => {
+                self.library.set_smb_share(share);
             }
             PlaybackAction::PlayLibraryFilm(index) => {
                 if index < film::library().len() {
@@ -1152,6 +1851,34 @@ impl PlaybackState {
             PlaybackAction::SetQueueScroll(offset) => {
                 self.queue_scroll = offset.max(0.0);
             }
+            PlaybackAction::SetCollectionScroll(offset) => {
+                self.collection_scroll = offset.max(0.0);
+            }
+            PlaybackAction::PlayCollectionFilm(film_id) => {
+                let collection = self
+                    .collection
+                    .clone()
+                    .filter(|view| view.films.iter().any(|film| film.id == film_id.as_str()))
+                    .or_else(|| super::bilibili::collection_for_film_id(&film_id))
+                    .or_else(|| super::douyin::collection_for_film_id(&film_id));
+                if let Some(collection) = collection {
+                    let source = collection.source;
+                    let films = collection.films;
+                    self.install_browse_queue(source, &films, None);
+                    if let Some(index) = film::library()
+                        .iter()
+                        .position(|item| item.id == film_id.as_str())
+                    {
+                        if index != self.current {
+                            self.select_film(index, true);
+                            let cn = self.film().cn;
+                            self.show_toast(format!("正在播放《{cn}》"), now);
+                        } else {
+                            self.playing = true;
+                        }
+                    }
+                }
+            }
             PlaybackAction::OpenPluginPanel => {
                 self.popover = None;
                 self.library.close();
@@ -1159,12 +1886,16 @@ impl PlaybackState {
                 self.plugin_hint = None;
                 self.jellyfin_dialog = None;
                 self.bilibili_dialog = None;
+                self.douyin_dialog = None;
+                self.smb_dialog = None;
             }
             PlaybackAction::ClosePluginPanel => {
                 self.plugins_open = false;
                 self.plugin_hint = None;
                 self.jellyfin_dialog = None;
                 self.bilibili_dialog = None;
+                self.douyin_dialog = None;
+                self.smb_dialog = None;
             }
             PlaybackAction::SwitchSource(source) => {
                 if !plugin::is_enabled(source) {
@@ -1202,6 +1933,12 @@ impl PlaybackState {
                         if source == SourceId::Bilibili {
                             self.bilibili_dialog = None;
                         }
+                        if source == SourceId::Douyin {
+                            self.douyin_dialog = None;
+                        }
+                        if source == SourceId::Smb {
+                            self.smb_dialog = None;
+                        }
                         self.show_toast(format!("已停用 {}，已切回本地片库", source.name()), now);
                     } else {
                         if self.plugin_hint == Some(source) {
@@ -1217,6 +1954,12 @@ impl PlaybackState {
                         if source == SourceId::Bilibili {
                             self.bilibili_dialog = None;
                         }
+                        if source == SourceId::Douyin {
+                            self.douyin_dialog = None;
+                        }
+                        if source == SourceId::Smb {
+                            self.smb_dialog = None;
+                        }
                         self.show_toast(format!("{}：已停用", source.name()), now);
                     }
                 }
@@ -1231,11 +1974,27 @@ impl PlaybackState {
                 } else if source == SourceId::Jellyfin || source == SourceId::Emby {
                     self.plugin_hint = None;
                     self.bilibili_dialog = None;
+                    self.douyin_dialog = None;
+                    self.smb_dialog = None;
                     self.jellyfin_dialog = Some(JellyfinDialog::for_source(source));
                 } else if source == SourceId::Bilibili {
                     self.plugin_hint = None;
                     self.jellyfin_dialog = None;
+                    self.douyin_dialog = None;
+                    self.smb_dialog = None;
                     self.bilibili_dialog = Some(BilibiliDialog::from_runtime());
+                } else if source == SourceId::Douyin {
+                    self.plugin_hint = None;
+                    self.jellyfin_dialog = None;
+                    self.bilibili_dialog = None;
+                    self.smb_dialog = None;
+                    self.douyin_dialog = Some(DouyinDialog::from_runtime());
+                } else if source == SourceId::Smb {
+                    self.plugin_hint = None;
+                    self.jellyfin_dialog = None;
+                    self.bilibili_dialog = None;
+                    self.douyin_dialog = None;
+                    self.smb_dialog = Some(SmbDialog::from_runtime());
                 } else {
                     self.plugin_hint = Some(source);
                     self.show_toast("该来源已内置", now);
@@ -1374,6 +2133,187 @@ impl PlaybackState {
                     )));
                 }
                 self.plugin_hint = None;
+            }
+            PlaybackAction::CloseDouyinDialog => {
+                self.douyin_dialog = None;
+            }
+            PlaybackAction::SetDouyinCookie(value) => {
+                if let Some(dialog) = self.douyin_dialog.as_mut() {
+                    if !dialog.busy {
+                        dialog.cookie = value.clone();
+                        dialog.focus = false;
+                    }
+                }
+            }
+            PlaybackAction::FocusDouyinDone => {
+                if let Some(dialog) = self.douyin_dialog.as_mut() {
+                    dialog.focus = false;
+                }
+            }
+            PlaybackAction::SubmitDouyinCookie => {
+                if let Some(dialog) = self.douyin_dialog.as_mut() {
+                    if dialog.busy {
+                        return;
+                    }
+                    let cookie = dialog.cookie.trim().to_owned();
+                    if cookie.is_empty() {
+                        dialog.message = Some(JellyfinFormMessage::error(
+                            "请粘贴浏览器 Cookie 后再验证登录",
+                        ));
+                        return;
+                    }
+                    dialog.busy = true;
+                    dialog.message = Some(JellyfinFormMessage::info("正在验证 Cookie…"));
+                }
+            }
+            PlaybackAction::ClearDouyinLogin => {
+                if let Some(dialog) = self.douyin_dialog.as_mut() {
+                    dialog.cookie.clear();
+                    dialog.busy = false;
+                    dialog.logged_in = false;
+                    dialog.message = Some(JellyfinFormMessage::info("已退出抖音登录"));
+                }
+                self.plugin_hint = None;
+            }
+            PlaybackAction::CloseSmbDialog => {
+                self.smb_dialog = None;
+            }
+            PlaybackAction::SetSmbField(field, value) => {
+                if let Some(dialog) = self.smb_dialog.as_mut() {
+                    if dialog.busy {
+                        return;
+                    }
+                    match field {
+                        SmbField::Name => dialog.name = value,
+                        SmbField::Host => dialog.host = value,
+                        SmbField::Share => dialog.share = value,
+                        SmbField::Path => dialog.path = value,
+                        SmbField::Username => dialog.username = value,
+                        SmbField::Password => dialog.password = value,
+                    }
+                    dialog.focus = None;
+                    dialog.message = None;
+                }
+            }
+            PlaybackAction::FocusSmbFieldDone => {
+                if let Some(dialog) = self.smb_dialog.as_mut() {
+                    dialog.focus = None;
+                }
+            }
+            PlaybackAction::NewSmbShare => {
+                if self.smb_dialog.as_ref().is_some_and(|dialog| dialog.busy) {
+                    return;
+                }
+                self.smb_dialog = Some(SmbDialog::from_runtime());
+            }
+            PlaybackAction::EditSmbShare(id) => {
+                if self.smb_dialog.as_ref().is_some_and(|dialog| dialog.busy) {
+                    return;
+                }
+                let prefs = crate::model::smb::prefs();
+                if let Some(share) = prefs.share(&id) {
+                    self.smb_dialog = Some(SmbDialog::edit(share));
+                }
+            }
+            PlaybackAction::DeleteSmbShare(id) => {
+                if self.smb_dialog.as_ref().is_some_and(|dialog| dialog.busy) {
+                    return;
+                }
+                let mut prefs = crate::model::smb::prefs();
+                let before = prefs.shares.len();
+                prefs.shares.retain(|share| share.id != id);
+                if prefs.shares.len() == before {
+                    return;
+                }
+                let max = prefs.shares.len().saturating_sub(1);
+                crate::model::smb::set_prefs(prefs);
+                if let Some(dialog) = self.smb_dialog.as_mut() {
+                    dialog.list_offset = dialog.list_offset.min(max);
+                    if dialog.editing_id.as_deref() == Some(id.as_str()) {
+                        dialog.editing_id = None;
+                        dialog.name.clear();
+                        dialog.host.clear();
+                        dialog.share.clear();
+                        dialog.path.clear();
+                        dialog.username.clear();
+                        dialog.password.clear();
+                        dialog.focus = Some(SmbField::Host);
+                    }
+                    dialog.message = Some(JellyfinFormMessage::info("已删除共享，正在更新片库…"));
+                }
+            }
+            PlaybackAction::RescanSmbShares => {
+                let Some(dialog) = self.smb_dialog.as_mut() else {
+                    return;
+                };
+                if dialog.busy {
+                    return;
+                }
+                if crate::model::smb::prefs().is_empty() {
+                    dialog.message = Some(JellyfinFormMessage::error("请先添加一个 SMB 共享"));
+                    return;
+                }
+                crate::model::smb::mark_scanning();
+                dialog.busy = true;
+                dialog.message = Some(JellyfinFormMessage::info("正在连接 SMB 共享并扫描影片…"));
+            }
+            PlaybackAction::ScrollSmbList(delta) => {
+                if let Some(dialog) = self.smb_dialog.as_mut() {
+                    let max = crate::model::smb::prefs().shares.len().saturating_sub(1);
+                    let next = (dialog.list_offset as i32 + delta).clamp(0, max as i32);
+                    dialog.list_offset = next as usize;
+                }
+            }
+            PlaybackAction::SubmitSmbShare => {
+                let Some(dialog) = self.smb_dialog.as_ref() else {
+                    return;
+                };
+                if dialog.busy {
+                    return;
+                }
+                let mut prefs = crate::model::smb::prefs();
+                let id = dialog
+                    .editing_id
+                    .clone()
+                    .unwrap_or_else(|| crate::model::smb::next_share_id(&prefs));
+                let is_new = !prefs.shares.iter().any(|share| share.id == id);
+                if is_new && prefs.shares.len() >= crate::model::smb::MAX_SHARES {
+                    if let Some(dialog) = self.smb_dialog.as_mut() {
+                        dialog.message = Some(JellyfinFormMessage::error(format!(
+                            "最多添加 {} 个共享项",
+                            crate::model::smb::MAX_SHARES
+                        )));
+                    }
+                    return;
+                }
+                match dialog.draft_share(id.clone()) {
+                    Ok(share) => {
+                        if let Some(existing) = prefs.shares.iter_mut().find(|item| item.id == id) {
+                            *existing = share.clone();
+                        } else {
+                            prefs.shares.push(share.clone());
+                        }
+                        crate::model::smb::set_prefs(prefs);
+                        crate::model::smb::mark_scanning();
+                        if let Some(dialog) = self.smb_dialog.as_mut() {
+                            dialog.editing_id = Some(id);
+                            dialog.name = share.name;
+                            dialog.host = share.host;
+                            dialog.share = share.share;
+                            dialog.path = share.path;
+                            dialog.username = share.username;
+                            dialog.busy = true;
+                            dialog.focus = None;
+                            dialog.message =
+                                Some(JellyfinFormMessage::info("正在连接共享并扫描影片…"));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(dialog) = self.smb_dialog.as_mut() {
+                            dialog.message = Some(JellyfinFormMessage::error(err));
+                        }
+                    }
+                }
             }
         }
     }

@@ -412,7 +412,10 @@ fn narrow_single_column_hides_rail_and_file_meta_and_stacks_controls() {
     assert!(has_text(&texts, "MIST HARBOR"));
     assert!(has_text(&texts, "已暂停"));
     assert!(has_text(&texts, "别回头，灯还亮着。"));
-    assert!(has_text(&texts, "播放中"));
+    assert!(
+        texts.iter().any(|text| text.starts_with("播放中")),
+        "队列当前项标签应与年份 / 时长合并为同一行"
+    );
     assert!(has_text(&texts, "1.0×"));
     // 单栏折叠隐藏文件名（参考稿 .meta-strip .file{display:none}）
     assert!(!has_text(&texts, "MistHarbor.2023.2160p.HDR.mkv"));

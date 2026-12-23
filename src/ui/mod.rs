@@ -2,12 +2,15 @@
 
 pub mod bilibili;
 pub mod center;
+pub mod danmaku;
+pub mod douyin;
 pub mod draw;
 pub mod jellyfin;
 pub mod overlay;
 pub mod plugins;
 pub mod rail;
 pub mod side;
+pub mod smb;
 
 use std::time::Duration;
 
@@ -48,20 +51,46 @@ where
             if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
                 actions.push(PlaybackAction::CloseBilibiliDialog);
             }
+        } else if state.douyin_dialog.is_some() {
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                actions.push(PlaybackAction::CloseDouyinDialog);
+            }
+        } else if state.smb_dialog.is_some() {
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                actions.push(PlaybackAction::CloseSmbDialog);
+            }
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
+                actions.push(PlaybackAction::SubmitSmbShare);
+            }
         } else if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             actions.push(PlaybackAction::ClosePluginPanel);
         }
     } else if overlay_open {
-        // 片库 Overlay 打开时：Esc 关闭，↑/↓ 选行，Enter 载入选中影片。
+        // 片库浏览器打开时：Esc 关闭，方向键在卡片网格 / 列表中选择，Enter 打开选中项；
+        // 查询词为空时左 / 右可在网格中移动，Backspace 返回上一级目录或分区。
         // 其余按键（含空格、字母）交给搜索框输入，不触发全局快捷键。
         if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             actions.push(PlaybackAction::CloseLibrary);
         }
+        let columns = overlay::grid_columns(rect);
+        let row_step = if columns > 0 { columns as i32 } else { 1 };
+        let query_empty = state.library.query.trim().is_empty();
         if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-            actions.push(PlaybackAction::MoveLibrarySelection(1));
+            actions.push(PlaybackAction::MoveLibrarySelection(row_step));
         }
         if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-            actions.push(PlaybackAction::MoveLibrarySelection(-1));
+            actions.push(PlaybackAction::MoveLibrarySelection(-row_step));
+        }
+        if columns > 0 && query_empty {
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+                actions.push(PlaybackAction::MoveLibrarySelection(-1));
+            }
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+                actions.push(PlaybackAction::MoveLibrarySelection(1));
+            }
+        }
+        if query_empty && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Backspace)) {
+            actions.push(PlaybackAction::LibraryBack);
         }
         if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
             actions.push(PlaybackAction::ActivateLibraryEntry(state.library.selected));
@@ -122,11 +151,10 @@ where
     let width = rect.width();
     let compact = width <= 1260.0;
     if state.immersive {
-        // 沉浸模式：隐藏左右栏，中栏单列居中，最大宽 1180，并按可用高度收拢避免控制条被裁切。
-        let content = immersive_content_rect(rect);
+        // 全屏播放：隐藏左右栏，画面铺满视口，时间轴与控制条叠在底部。
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);
         block_under_overlay(&mut view, rect, state.library.open || state.plugins_open);
-        center::draw(&mut view, content);
+        center::draw(&mut view, rect);
     } else if width <= 1080.0 {
         // 窄屏单栏折叠：左栏隐藏，中栏与右栏上下堆叠，整页可纵向滚动（参考稿 @media(max-width:1080px)）。
         draw_narrow(ui, assets, state, &mut actions, rect, now);
@@ -197,7 +225,10 @@ where
         overlay::draw(&mut view, rect);
     }
     if state.plugins_open {
-        let dialog_open = state.jellyfin_dialog.is_some() || state.bilibili_dialog.is_some();
+        let dialog_open = state.jellyfin_dialog.is_some()
+            || state.bilibili_dialog.is_some()
+            || state.douyin_dialog.is_some()
+            || state.smb_dialog.is_some();
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);
         if dialog_open {
             view.blocked_rect = Some(rect);
@@ -211,6 +242,14 @@ where
     if state.plugins_open && state.bilibili_dialog.is_some() {
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);
         bilibili::draw(&mut view, rect);
+    }
+    if state.plugins_open && state.douyin_dialog.is_some() {
+        let mut view = View::new(ui, assets, state, &mut actions, compact, now);
+        douyin::draw(&mut view, rect);
+    }
+    if state.plugins_open && state.smb_dialog.is_some() {
+        let mut view = View::new(ui, assets, state, &mut actions, compact, now);
+        smb::draw(&mut view, rect);
     }
 
     let had_actions = !actions.is_empty();
@@ -232,7 +271,7 @@ where
         ctx.request_repaint();
     }
     if let Some(toast) = state.active_toast(now) {
-        paint_toast(ui, rect, toast, now);
+        paint_toast(ui, rect, toast, now, state.immersive);
         // Toast 淡入/淡出需要连续帧。
         ctx.request_repaint_after(Duration::from_millis(16));
     }
@@ -350,7 +389,7 @@ fn block_under_overlay(view: &mut View, screen: Rect, blocked: bool) {
 }
 
 /// 底部居中的 Toast：白底黑字胶囊、淡入上移、2.1 秒后淡出。
-fn paint_toast(ui: &Ui, screen: Rect, toast: &Toast, now: f64) {
+fn paint_toast(ui: &Ui, screen: Rect, toast: &Toast, now: f64, fullscreen: bool) {
     let ease_out = |x: f32| 1.0 - (1.0 - x) * (1.0 - x);
     let in_t = (((now - toast.shown_at) / TOAST_FADE_SECS) as f32).clamp(0.0, 1.0);
     let out_t = (((toast.expires_at - now) / TOAST_FADE_SECS) as f32).clamp(0.0, 1.0);
@@ -365,10 +404,13 @@ fn paint_toast(ui: &Ui, screen: Rect, toast: &Toast, now: f64) {
     let width = g.size().x + 32.0;
     let height = g.size().y + 20.0;
     let y_offset = (1.0 - ease_out(in_t)) * 10.0;
-    let center = Pos2::new(
-        screen.center().x,
-        screen.bottom() - 28.0 - height * 0.5 + y_offset,
-    );
+    // 全屏时底部被时间轴与控制条占用，Toast 改到顶部居中，避免遮挡播放控制。
+    let center_y = if fullscreen {
+        screen.top() + 28.0 + height * 0.5 - y_offset
+    } else {
+        screen.bottom() - 28.0 - height * 0.5 + y_offset
+    };
+    let center = Pos2::new(screen.center().x, center_y);
     let toast_rect = Rect::from_center_size(center, Vec2::new(width, height));
     let radius = (height * 0.5).round().clamp(0.0, 255.0) as u8;
     draw::panel_shadow(&p, toast_rect, radius, 8.0, 0.75 * visible);
@@ -419,28 +461,6 @@ fn paint_background(painter: &Painter, assets: &Assets, film_img: &str, rect: Re
         theme::ACCENT,
         24,
     );
-}
-
-/// 沉浸模式中栏内容区：`.app` 内边距 18/22，中栏宽 min(1180, 可用宽, 按可用高度收拢的 16:9 宽度)，
-/// 再扣除中栏自身内边距（上 6 / 右 4 / 下 4 / 左 6）。
-fn immersive_content_rect(rect: Rect) -> Rect {
-    let area = Rect::from_min_max(
-        Pos2::new(rect.left() + 22.0, rect.top() + 18.0),
-        Pos2::new(rect.right() - 22.0, rect.bottom() - 18.0),
-    );
-    // 16:9 放映框之外的固定高度：顶栏 40 + 间距 12 + 片名区 87.5 + 元信息 27
-    // + 时间轴 79.5 + 控制条 61 = 307；再加中栏上下内边距 10。
-    let frame_reserve = 307.0 + 10.0;
-    let max_w_by_height = ((area.height() - frame_reserve) * 16.0 / 9.0).max(480.0);
-    let box_w = area.width().min(1180.0).min(max_w_by_height);
-    let column = Rect::from_min_size(
-        Pos2::new(rect.center().x - box_w * 0.5, area.top()),
-        Vec2::new(box_w, area.height()),
-    );
-    Rect::from_min_max(
-        Pos2::new(column.left() + 6.0, column.top() + 6.0),
-        Pos2::new(column.right() - 4.0, column.bottom() - 4.0),
-    )
 }
 
 /// 三栏布局几何（供测试与后续 S5 响应式复用）。
