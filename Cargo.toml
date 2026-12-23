@@ -14,7 +14,7 @@ name = "moban-player"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
 egui = "0.38.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 resvg = { version = "0.51.0", default-features = false }
