@@ -23,11 +23,15 @@ pub const STREAM_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) A
 pub const STREAM_REFERER: &str = "https://www.douyin.com/";
 
 const FEED_PAGE_SIZE: u32 = 18;
+/// 抖音网页推荐接口单次返回条数很少（常见 2–6 条），一次浏览请求内连续翻几页，
+/// 累计到足够一屏的条目再返回，避免列表只有寥寥几个。
+const FEED_BATCH_TARGET: usize = 12;
+const FEED_MAX_REFRESH_PAGES: u32 = 6;
 const SEARCH_PAGE_SIZE: u32 = 10;
 const HISTORY_PAGE_SIZE: u32 = 20;
 const COLLECTION_PAGE_SIZE: u32 = 20;
 const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
-pub const POSTER_LIMIT: usize = 12;
+pub const POSTER_LIMIT: usize = 24;
 const MIX_PAGE_SIZE: u32 = 20;
 const MIX_MAX_PAGES: usize = 10;
 const POSTER_WORKERS: usize = 4;
@@ -510,17 +514,122 @@ impl DouyinClient {
 
     /// 首页推荐（`/aweme/v1/web/tab/feed/`，按 `refresh_index` 翻页）。
     pub fn fetch_recommend(&self, page: u32) -> Result<DouyinBrowsePage, DouyinError> {
-        let page = page.max(1);
+        self.fetch_recommend_with_cookie(page, None)
+    }
+
+    /// 带登录 Cookie 的首页推荐。
+    ///
+    /// 该接口即使带上 `count`，每次也常常只返回 2–6 条；这里在单次浏览请求内
+    /// 自动连续翻页（后续页并发请求）并去重，累计到 [`FEED_BATCH_TARGET`] 条左右
+    /// 再返回，`next_cursor` 指向尚未请求的下一页 `refresh_index + 1`。
+    pub fn fetch_recommend_with_cookie(
+        &self,
+        page: u32,
+        cookie: Option<&str>,
+    ) -> Result<DouyinBrowsePage, DouyinError> {
+        let start = page.max(1);
         let count = FEED_PAGE_SIZE.to_string();
-        let refresh = page.to_string();
+        // 并发前先确保 ttwid 已初始化，避免多条线程重复握手。
+        let _ = self.cookie_with_ttwid(cookie)?;
+        let mut cursor = start;
+        let mut videos: Vec<RemoteDouyinVideo> = Vec::new();
+        let mut seen_ids: Vec<String> = Vec::new();
+        let mut has_more = true;
+        let mut pages_fetched = 0u32;
+        while pages_fetched < FEED_MAX_REFRESH_PAGES
+            && has_more
+            && (pages_fetched == 0 || videos.len() < FEED_BATCH_TARGET)
+        {
+            let remaining = FEED_MAX_REFRESH_PAGES - pages_fetched;
+            // 首轮直接并发拉 4 页，通常一轮即可超过目标条数；不足时再补 2 页。
+            let wave = if pages_fetched == 0 {
+                remaining.min(4)
+            } else {
+                remaining.min(2)
+            };
+            let indices: Vec<u32> = (cursor..cursor + wave).collect();
+            let results: Vec<Result<(Vec<RemoteDouyinVideo>, bool), DouyinError>> = if wave == 1 {
+                vec![self.fetch_recommend_page(indices[0], &count, cookie)]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = indices
+                        .iter()
+                        .map(|&index| {
+                            let count = count.as_str();
+                            scope.spawn(move || self.fetch_recommend_page(index, count, cookie))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(DouyinError::Network("抖音推荐加载线程意外中断".to_owned()))
+                            })
+                        })
+                        .collect()
+                })
+            };
+            pages_fetched += wave;
+            let mut any_ok = false;
+            let mut batch_has_more = false;
+            let mut last_error: Option<DouyinError> = None;
+            for result in results {
+                match result {
+                    Ok((batch, more)) => {
+                        any_ok = true;
+                        batch_has_more = more;
+                        for video in batch {
+                            if !seen_ids.iter().any(|id| id == &video.aweme_id) {
+                                seen_ids.push(video.aweme_id.clone());
+                                videos.push(video);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if last_error.is_none() {
+                            last_error = Some(err);
+                        }
+                    }
+                }
+            }
+            if !any_ok {
+                if videos.is_empty() {
+                    return Err(last_error.unwrap_or_else(|| {
+                        DouyinError::Network("抖音推荐加载失败，请重试".to_owned())
+                    }));
+                }
+                // 已有部分结果时先交付这一批，下一次加载再从同一游标继续。
+                has_more = true;
+                break;
+            }
+            cursor += wave;
+            has_more = batch_has_more;
+        }
+        Ok(DouyinBrowsePage {
+            has_more: has_more && !videos.is_empty(),
+            videos,
+            next_cursor: Some(cursor.to_string()),
+            posters: Vec::new(),
+            poster_failures: 0,
+        })
+    }
+
+    /// 请求单个 `refresh_index` 的推荐页，返回（视频列表, 是否还有更多）。
+    fn fetch_recommend_page(
+        &self,
+        page: u32,
+        count: &str,
+        cookie: Option<&str>,
+    ) -> Result<(Vec<RemoteDouyinVideo>, bool), DouyinError> {
+        let refresh = (page.max(1) - 1).to_string();
         let value = self.signed_get(
             "/aweme/v1/web/tab/feed/",
             &[
-                ("count", count.as_str()),
+                ("count", count),
                 ("refresh_index", refresh.as_str()),
                 ("refer", "1"),
             ],
-            None,
+            cookie,
             "https://www.douyin.com/?recommend=1",
         )?;
         let code = status_code(&value);
@@ -529,13 +638,7 @@ impl DouyinClient {
         }
         let videos = parse_aweme_list(&value, &DouyinSource::Recommend);
         let has_more = value_bool(&value, "has_more");
-        Ok(DouyinBrowsePage {
-            has_more: has_more && !videos.is_empty(),
-            videos,
-            next_cursor: Some((page + 1).to_string()),
-            posters: Vec::new(),
-            poster_failures: 0,
-        })
+        Ok((videos, has_more))
     }
 
     /// 全站视频搜索（`/aweme/v1/web/general/search/single/`），需要登录 Cookie。
@@ -713,7 +816,9 @@ impl DouyinClient {
         cookie: Option<&str>,
     ) -> Result<DouyinBrowsePage, DouyinError> {
         let mut page = match request {
-            DouyinFeedRequest::Recommend { page } => self.fetch_recommend(*page)?,
+            DouyinFeedRequest::Recommend { page } => {
+                self.fetch_recommend_with_cookie(*page, cookie)?
+            }
             DouyinFeedRequest::Search { keyword, offset } => {
                 self.fetch_search(cookie, keyword, *offset)?
             }

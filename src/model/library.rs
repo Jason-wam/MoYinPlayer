@@ -880,12 +880,17 @@ impl DouyinBrowse {
                     return Some((DouyinFeedRequest::Recommend { page: 1 }, false));
                 }
                 if self.load_more_requested && !self.home.loading {
+                    // 推荐接口单次请求内部会连续翻多页，下一页游标以服务端结果为准。
+                    let page = self
+                        .home
+                        .next_cursor
+                        .as_deref()
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .unwrap_or(self.home.page + 1);
                     return douyin_next_page_request(
                         &self.home,
                         true,
-                        DouyinFeedRequest::Recommend {
-                            page: self.home.page + 1,
-                        },
+                        DouyinFeedRequest::Recommend { page },
                     );
                 }
                 None

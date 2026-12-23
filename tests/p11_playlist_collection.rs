@@ -653,3 +653,85 @@ fn collection_bar_renders_douyin_title_on_wide_layout() {
     assert!(wide.iter().any(|text| text.contains("抖音第一集")));
     assert!(wide.iter().any(|text| text.contains("抖音第二集")));
 }
+
+#[test]
+fn douyin_recommend_aggregates_small_pages_and_advances_cursor() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let requests = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        // 单页只返回 2 条：首轮并发 4 页不足 12 条，会再补 2 页，共 6 次请求。
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            requests.lock().unwrap().push(request.clone());
+            let refresh: u32 = request
+                .split("refresh_index=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .and_then(|value| value.parse().ok())
+                .expect("推荐请求应带 refresh_index");
+            let item = |id: String, title: &str| {
+                serde_json::json!({
+                    "aweme_id": id,
+                    "desc": title,
+                    "create_time": 1_700_000_000_u64,
+                    "author": { "nickname": "推荐作者", "uid": "u1" },
+                    "video": {
+                        "duration": 30_000_u64,
+                        "cover": { "url_list": [format!("https://img.example/{id}.jpg")] },
+                        "play_addr": { "url_list": [format!("https://video.example/{id}.mp4")] }
+                    }
+                })
+            };
+            let body = serde_json::json!({
+                "status_code": 0,
+                "aweme_list": [
+                    item(format!("80{refresh}1"), &format!("推荐第 {refresh} 页 A")),
+                    item(format!("80{refresh}2"), &format!("推荐第 {refresh} 页 B"))
+                ],
+                "has_more": true
+            });
+            let text = body.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                text.len(),
+                text
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        let captured = requests.lock().unwrap().iter().cloned().collect::<Vec<_>>();
+        captured
+    });
+    let base = format!("http://{addr}");
+    let client = DouyinClient::with_endpoints(
+        DouyinEndpoints::new(base.clone(), base),
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let page = client
+        .fetch_recommend_with_cookie(1, Some("ttwid=test; sessionid=abc"))
+        .unwrap();
+    assert_eq!(page.videos.len(), 12, "单页 2 条时应自动累计到一屏数量");
+    assert_eq!(page.next_cursor.as_deref(), Some("7"));
+    assert!(page.has_more);
+    let mut refresh_indices: Vec<u32> = page
+        .videos
+        .iter()
+        .map(|video| {
+            let digits: String = video.aweme_id.chars().skip(2).take(1).collect();
+            digits.parse().unwrap()
+        })
+        .collect();
+    refresh_indices.sort_unstable();
+    refresh_indices.dedup();
+    assert_eq!(refresh_indices, vec![0, 1, 2, 3, 4, 5]);
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(requests
+        .iter()
+        .all(|req| req.starts_with("GET /aweme/v1/web/tab/feed/")));
+}

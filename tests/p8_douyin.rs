@@ -118,7 +118,8 @@ fn douyin_browse_paginates_dedupes_and_switches_sections() {
     assert!(browse.home.has_more);
     browse.request_more();
     let (req2, _) = browse.next_request("").expect("应请求下一页");
-    assert_eq!(req2, DouyinFeedRequest::Recommend { page: 2 });
+    // 推荐接口会在单次请求内连续翻页，翻页游标沿用响应返回的 next_cursor。
+    assert_eq!(req2, DouyinFeedRequest::Recommend { page: 18 });
     browse.mark_loading(&req2);
     browse.commit_page(
         &req2,
