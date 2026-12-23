@@ -143,15 +143,14 @@ pub fn open_input(
                 options.set("headers", &joined);
             }
             let cancel_for_check = cancel.clone();
-            let deadline = Instant::now() + timeout;
-            let interrupt = move || {
-                cancel_for_check
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
-                    || Instant::now() >= deadline
-            };
+            let deadline = Arc::new(OpenDeadline::new(timeout));
+            let deadline_for_check = deadline.clone();
+            let interrupt = move || deadline_for_check.interrupt(cancel_for_check.as_deref());
             match format::input_with_interrupt_and_dictionary(Path::new(url), interrupt, options) {
-                Ok(input) => Ok(input),
+                Ok(input) => {
+                    deadline.disarm();
+                    Ok(input)
+                }
                 Err(err) => {
                     let cancelled = cancel
                         .as_ref()
@@ -160,7 +159,7 @@ pub fn open_input(
                     let lowered = err_text.to_ascii_lowercase();
                     if cancelled {
                         Err(format!("已取消打开远程媒体 {}", shorten_url(url)))
-                    } else if Instant::now() >= deadline
+                    } else if deadline.past_deadline()
                         || lowered.contains("timed out")
                         || lowered.contains("timeout")
                     {
@@ -175,5 +174,63 @@ pub fn open_input(
                 }
             }
         }
+    }
+}
+
+/// 打开阶段的超时守卫：中断回调同时检查取消标志与打开截止时间。
+/// 打开成功后必须调用 [`Self::disarm`]——libavformat 会在后续读取期间继续持有该回调，
+/// 若不解除截止时间，远程流播放到超时时刻后每次读取都会被中断，表现为画面永久卡在缓冲。
+struct OpenDeadline {
+    deadline: Instant,
+    armed: AtomicBool,
+}
+
+impl OpenDeadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + timeout,
+            armed: AtomicBool::new(true),
+        }
+    }
+
+    fn interrupt(&self, cancel: Option<&AtomicBool>) -> bool {
+        cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || (self.armed.load(Ordering::Relaxed) && Instant::now() >= self.deadline)
+    }
+
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::Relaxed);
+    }
+
+    fn past_deadline(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn open_deadline_disarms_after_open_and_keeps_cancel_alive() {
+        let deadline = OpenDeadline::new(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(35));
+        assert!(
+            deadline.interrupt(None),
+            "打开阶段超时后应中断阻塞的打开操作"
+        );
+        deadline.disarm();
+        assert!(
+            !deadline.interrupt(None),
+            "打开成功后读取阶段不应再被打开截止时间打断"
+        );
+        let cancel = AtomicBool::new(false);
+        assert!(!deadline.interrupt(Some(&cancel)));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            deadline.interrupt(Some(&cancel)),
+            "取消标志在读取阶段仍应生效"
+        );
     }
 }

@@ -311,6 +311,53 @@ fn remote_probe_and_engine_play_pause_seek_over_http_with_headers() {
     assert!(log.iter().all(|req| req.contains("user-agent: shutter/")));
 }
 
+/// 生成极小的 8kHz 单声道 8-bit PCM WAV（无需外部测试素材），用于验证打开完成后的持续读取。
+fn tiny_wav_bytes(samples: usize) -> Vec<u8> {
+    let data_len = samples as u32;
+    let mut out = Vec::with_capacity(44 + samples);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&8000u32.to_le_bytes());
+    out.extend_from_slice(&8000u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend(std::iter::repeat_n(128u8, samples));
+    out
+}
+
+#[test]
+fn remote_input_keeps_reading_after_open_timeout_window() {
+    // 打开阶段的超时中断不能延续到播放读取阶段：否则远程流播放到 15 秒（打开超时）后
+    // 每次读包都会被中断回调打断，表现为画面卡在缓冲、进度不再推进。
+    let body = tiny_wav_bytes(160_000);
+    let server = TestServer::start(body);
+    let source = MediaSource::remote(server.url("/tone.wav"));
+    let mut input = source::open_input(&source, Duration::from_millis(250), None)
+        .expect("打开本地 HTTP WAV 流");
+    thread::sleep(Duration::from_millis(400));
+    let mut packets = 0usize;
+    let mut bytes = 0usize;
+    for (_stream, packet) in input.packets() {
+        if packet.size() > 0 {
+            packets += 1;
+            bytes += packet.size();
+        }
+        if packets >= 8 {
+            break;
+        }
+    }
+    assert!(
+        packets > 0 && bytes > 0,
+        "打开超时窗口结束后仍应能继续读取媒体包"
+    );
+}
+
 #[test]
 fn remote_open_failures_report_recoverable_errors_and_cancel() {
     // 连接被拒绝：探测与引擎都返回可读错误，不 panic

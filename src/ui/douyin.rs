@@ -211,34 +211,53 @@ pub fn draw(v: &mut View, screen: Rect) {
         Pos2::new(l.input.left() + 12.0, l.input.top() + 8.0),
         Pos2::new(l.input.right() - 12.0, l.input.bottom() - 8.0),
     );
-    let edit = eframe::egui::TextEdit::multiline(&mut current)
-        .id(input_id)
-        .frame(eframe::egui::Frame::NONE)
-        .margin(eframe::egui::Margin::same(0))
-        .font(theme::regular(12.0))
-        .text_color(if dialog.busy {
-            theme::INK_4
-        } else {
-            theme::INK
-        })
-        .hint_text(
-            eframe::egui::RichText::new(
-                "粘贴完整 Cookie，例如 sessionid=...; passport_csrf_token=...; ...",
-            )
-            .font(theme::regular(12.0))
-            .color(theme::INK_4),
-        )
-        .interactive(!dialog.busy)
-        .desired_width(edit_rect.width())
-        .min_size(edit_rect.size())
-        .lock_focus(true);
-    let response = v.ui.put(edit_rect, edit);
-    if dialog.focus && !dialog.busy {
-        response.request_focus();
-        v.push(PlaybackAction::FocusDouyinDone);
-    }
-    if dialog.busy {
-        response.surrender_focus();
+    // 多行文本放在固定视口的滚动区内：长 Cookie 只在输入框内部滚动换行，
+    // 不会撑破 TextEdit 高度而覆盖状态条、按钮或溢出对话框。
+    let mut edit_response = None;
+    let scope = eframe::egui::UiBuilder::new()
+        .max_rect(edit_rect)
+        .layout(eframe::egui::Layout::top_down(eframe::egui::Align::LEFT));
+    v.ui.scope_builder(scope, |ui| {
+        ui.set_clip_rect(edit_rect);
+        eframe::egui::ScrollArea::vertical()
+            .id_salt(("shutter", "douyin-cookie-scroll"))
+            .max_height(edit_rect.height())
+            .min_scrolled_height(edit_rect.height())
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let content_w = ui.available_width().max(1.0);
+                let edit = eframe::egui::TextEdit::multiline(&mut current)
+                    .id(input_id)
+                    .frame(eframe::egui::Frame::NONE)
+                    .margin(eframe::egui::Margin::same(0))
+                    .font(theme::regular(12.0))
+                    .text_color(if dialog.busy {
+                        theme::INK_4
+                    } else {
+                        theme::INK
+                    })
+                    .hint_text(
+                        eframe::egui::RichText::new(
+                            "粘贴完整 Cookie，例如 sessionid=...; passport_csrf_token=...; ...",
+                        )
+                        .font(theme::regular(12.0))
+                        .color(theme::INK_4),
+                    )
+                    .interactive(!dialog.busy)
+                    .desired_width(content_w)
+                    .min_size(Vec2::new(content_w, edit_rect.height()))
+                    .lock_focus(true);
+                edit_response = Some(ui.add(edit));
+            });
+    });
+    if let Some(response) = edit_response {
+        if dialog.focus && !dialog.busy {
+            response.request_focus();
+            v.push(PlaybackAction::FocusDouyinDone);
+        }
+        if dialog.busy {
+            response.surrender_focus();
+        }
     }
     if current != dialog.cookie && !dialog.busy {
         v.push(PlaybackAction::SetDouyinCookie(current));

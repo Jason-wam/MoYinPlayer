@@ -738,3 +738,23 @@ fn rail_nav_and_source_rows_share_alignment_and_text_size() {
         "导航与片库来源行距应统一为 44: nav={nav_step} source={source_step}"
     );
 }
+
+#[test]
+fn main_title_font_stays_compact() {
+    let mut h = Harness::new(1440.0, 900.0);
+    h.frame();
+    let title = h.state.film().cn;
+    let max_h = h
+        .last
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if text.galley.text() == title => Some(text.galley.size().y),
+            _ => None,
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(max_h > 0.0, "主界面应绘制当前影片标题");
+    assert!(
+        max_h <= 39.0,
+        "主界面标题字号应收敛，实际标题高度 {max_h}px"
+    );
+}

@@ -512,6 +512,60 @@ fn douyin_cookie_input_accepts_paste_after_open_without_clicking() {
 }
 
 #[test]
+fn douyin_cookie_long_input_clips_and_scrolls_inside_box() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = reset_world();
+    let mut h = Harness::new();
+    h.state
+        .apply(PlaybackAction::SwitchSource(SourceId::Douyin), 1.0);
+    h.state.apply(PlaybackAction::OpenPluginPanel, 1.1);
+    h.frame();
+    h.click_text(|t| t == "填写 Cookie");
+    let mut cookie = String::new();
+    for i in 0..80 {
+        cookie.push_str(&format!(
+            "token_{i:02}=abcdefghijklmnopqrstuvwxyz0123456789abcdef; "
+        ));
+    }
+    h.state
+        .apply(PlaybackAction::SetDouyinCookie(cookie.clone()), 1.2);
+    h.frame();
+    h.frame();
+
+    let layout = douyin_ui::layout(
+        h.screen(),
+        h.state.douyin_dialog.as_ref().unwrap().logged_in,
+    );
+    let edit_rect = Rect::from_min_max(
+        Pos2::new(layout.input.left() + 12.0, layout.input.top() + 8.0),
+        Pos2::new(layout.input.right() - 12.0, layout.input.bottom() - 8.0),
+    );
+    let mut found = false;
+    for clipped in &h.last {
+        if let Shape::Text(text) = &clipped.shape {
+            if text.galley.text().contains("token_00=") {
+                found = true;
+                let clip = clipped.clip_rect;
+                assert!(
+                    clip.top() >= edit_rect.top() - 1.0
+                        && clip.bottom() <= edit_rect.bottom() + 1.0
+                        && clip.left() >= edit_rect.left() - 1.0
+                        && clip.right() <= edit_rect.right() + 1.0,
+                    "长 Cookie 文本应被裁剪在输入框内：clip={clip:?} edit={edit_rect:?}"
+                );
+            }
+        }
+    }
+    assert!(found, "输入框内应绘制 Cookie 文本: {:?}", h.texts());
+
+    // 长文本不应把状态条 / 按钮挤出对话框：布局区仍位于面板内且互不重叠。
+    let panel = layout.panel;
+    assert!(layout.primary.bottom() <= panel.bottom() + 0.5);
+    assert!(layout.primary.top() >= layout.input.bottom());
+    assert!(layout.primary.top() > layout.input.bottom() + 4.0);
+}
+
+#[test]
 fn douyin_overlay_shows_tabs_entries_and_plays_selected_film() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = reset_world();
