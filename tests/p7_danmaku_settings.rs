@@ -119,7 +119,18 @@ impl Harness {
             .iter()
             .filter_map(|clipped| match &clipped.shape {
                 Shape::Text(text) if text.galley.text() == needle => {
-                    text.galley.job.sections.first().map(|s| s.format.color)
+                    let color = text
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(Color32::PLACEHOLDER, |s| s.format.color);
+                    // 弹幕排版缓存使用占位色，实际颜色由绘制时传入的 fallback color 决定。
+                    Some(if color == Color32::PLACEHOLDER {
+                        text.fallback_color
+                    } else {
+                        color
+                    })
                 }
                 _ => None,
             })

@@ -119,6 +119,17 @@ pub fn open_input(
     timeout: Duration,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<format::context::Input, String> {
+    open_input_with_abort(media, timeout, cancel, None)
+}
+
+/// 同 [`open_input`]，额外支持一个「临时中断」标志：播放期间 seek / 切换音轨 / 替换读取线程时
+/// 置位即可打断阻塞中的网络读取；交由调用方在重置 FFmpeg 读取状态前自行清除。
+pub fn open_input_with_abort(
+    media: &MediaSource,
+    timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+    io_abort: Option<Arc<AtomicBool>>,
+) -> Result<format::context::Input, String> {
     match &media.location {
         MediaLocation::Local(path) => {
             format::input(path).map_err(|err| format!("无法打开 {}：{err}", path.display()))
@@ -143,9 +154,13 @@ pub fn open_input(
                 options.set("headers", &joined);
             }
             let cancel_for_check = cancel.clone();
+            let abort_for_check = io_abort.clone();
             let deadline = Arc::new(OpenDeadline::new(timeout));
             let deadline_for_check = deadline.clone();
-            let interrupt = move || deadline_for_check.interrupt(cancel_for_check.as_deref());
+            let interrupt = move || {
+                deadline_for_check
+                    .interrupt(cancel_for_check.as_deref(), abort_for_check.as_deref())
+            };
             match format::input_with_interrupt_and_dictionary(Path::new(url), interrupt, options) {
                 Ok(input) => {
                     deadline.disarm();
@@ -155,9 +170,12 @@ pub fn open_input(
                     let cancelled = cancel
                         .as_ref()
                         .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    let aborted = io_abort
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
                     let err_text = err.to_string();
                     let lowered = err_text.to_ascii_lowercase();
-                    if cancelled {
+                    if cancelled || aborted {
                         Err(format!("已取消打开远程媒体 {}", shorten_url(url)))
                     } else if deadline.past_deadline()
                         || lowered.contains("timed out")
@@ -193,8 +211,9 @@ impl OpenDeadline {
         }
     }
 
-    fn interrupt(&self, cancel: Option<&AtomicBool>) -> bool {
+    fn interrupt(&self, cancel: Option<&AtomicBool>, io_abort: Option<&AtomicBool>) -> bool {
         cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || io_abort.is_some_and(|flag| flag.load(Ordering::Relaxed))
             || (self.armed.load(Ordering::Relaxed) && Instant::now() >= self.deadline)
     }
 
@@ -217,20 +236,27 @@ mod tests {
         let deadline = OpenDeadline::new(Duration::from_millis(20));
         thread::sleep(Duration::from_millis(35));
         assert!(
-            deadline.interrupt(None),
+            deadline.interrupt(None, None),
             "打开阶段超时后应中断阻塞的打开操作"
         );
         deadline.disarm();
         assert!(
-            !deadline.interrupt(None),
+            !deadline.interrupt(None, None),
             "打开成功后读取阶段不应再被打开截止时间打断"
         );
         let cancel = AtomicBool::new(false);
-        assert!(!deadline.interrupt(Some(&cancel)));
+        assert!(!deadline.interrupt(Some(&cancel), None));
         cancel.store(true, Ordering::Relaxed);
         assert!(
-            deadline.interrupt(Some(&cancel)),
+            deadline.interrupt(Some(&cancel), None),
             "取消标志在读取阶段仍应生效"
+        );
+        let cancel = AtomicBool::new(false);
+        let io_abort = AtomicBool::new(false);
+        io_abort.store(true, Ordering::Relaxed);
+        assert!(
+            deadline.interrupt(Some(&cancel), Some(&io_abort)),
+            "临时中断标志在读取阶段应能打断当前读取"
         );
     }
 }

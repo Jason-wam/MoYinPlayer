@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,15 +19,52 @@ use ffmpeg::format::sample::Type as SampleType;
 use ffmpeg::format::Sample as SampleFormat;
 use ffmpeg::software::{resampling, scaling};
 use ffmpeg::util::channel_layout::ChannelLayout;
-use ffmpeg::{codec, format, frame, media};
+use ffmpeg::{codec, format, frame, media, Packet};
 use ffmpeg_next as ffmpeg;
 
 use super::source::{self as media_source, MediaLocation, MediaSource};
 
 const MAX_VIDEO_W: u32 = 1280;
 const MAX_VIDEO_H: u32 = 720;
-const AUDIO_TARGET_SECS: f64 = 0.35;
-const AUDIO_MAX_SECS: f64 = 2.0;
+/// 解码侧音频缓冲目标（秒）：吸收解码与调度抖动，又不至于让起播 / 拖动变得迟钝。
+const AUDIO_TARGET_SECS: f64 = 0.8;
+const AUDIO_MAX_SECS: f64 = 4.0;
+/// 已解码视频帧缓冲（约 0.3–0.4 秒）；压缩包在读取线程中另有更大的预读队列。
+const VIDEO_FRAME_BUFFER: usize = 8;
+/// 读取线程预读队列（压缩包）：提前缓存数据，避免网络抖动直接卡住解码与画面推进。
+const VIDEO_PACKET_BUFFER: usize = 360;
+const AUDIO_PACKET_BUFFER: usize = 360;
+const MAX_RECONNECT_ATTEMPTS: u32 = 4;
+const RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(3);
+
+struct TaggedPacket {
+    generation: u64,
+    packet: Packet,
+}
+
+enum ReaderEvent {
+    Opened {
+        generation: u64,
+        warning: Option<String>,
+    },
+    Eof {
+        generation: u64,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
+    OpenFailed {
+        generation: u64,
+        message: String,
+    },
+}
+
+struct AudioStreamMeta {
+    index: usize,
+    tb: f64,
+    params: codec::Parameters,
+}
 
 #[derive(Clone, Debug)]
 pub struct FrameData {
@@ -141,6 +178,36 @@ impl MediaEngine {
         rate: f32,
         volume: f32,
     ) -> Self {
+        Self::open_source_with_fallbacks(
+            source,
+            Vec::new(),
+            start,
+            autoplay,
+            audio_track,
+            rate,
+            volume,
+        )
+    }
+
+    /// 同 [`Self::open_source`]，并携带备用来源（如 B 站 / 抖音直链的镜像地址）：
+    /// 打开失败或播放中断时会自动切换到下一个来源并从当前播放位置续播。
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_source_with_fallbacks(
+        source: MediaSource,
+        fallbacks: Vec<MediaSource>,
+        start: f64,
+        autoplay: bool,
+        audio_track: usize,
+        rate: f32,
+        volume: f32,
+    ) -> Self {
+        let mut sources = Vec::with_capacity(1 + fallbacks.len());
+        sources.push(source.clone());
+        for fallback in fallbacks {
+            if !sources.contains(&fallback) {
+                sources.push(fallback);
+            }
+        }
         let shared = Arc::new(Shared {
             ring: Mutex::new(VecDeque::new()),
             playing: AtomicBool::new(autoplay),
@@ -159,14 +226,13 @@ impl MediaEngine {
         });
         let (tx, rx) = mpsc::channel();
         let worker_shared = shared.clone();
-        let worker_source = source.clone();
         let open_abort = Arc::new(AtomicBool::new(false));
         let worker_abort = open_abort.clone();
         let join = thread::Builder::new()
             .name("shutter-media".to_owned())
             .spawn(move || {
                 let result = Worker::new(
-                    worker_source,
+                    sources,
                     start,
                     autoplay,
                     audio_track,
@@ -263,7 +329,25 @@ struct DecodedVideo {
 }
 
 struct Worker {
-    input: format::context::Input,
+    /// 首选来源 + 备用来源（B 站 / 抖音镜像），读取失败时按顺序轮换重连。
+    sources: Vec<MediaSource>,
+    source_idx: usize,
+    /// 引擎生命周期取消标志（MediaEngine 销毁时置位）。
+    cancel: Arc<AtomicBool>,
+    reader_abort: Arc<AtomicBool>,
+    reader_handle: Option<JoinHandle<()>>,
+    v_rx: Option<Receiver<TaggedPacket>>,
+    a_rx: Option<Receiver<TaggedPacket>>,
+    event_tx: Sender<ReaderEvent>,
+    event_rx: Receiver<ReaderEvent>,
+    read_generation: u64,
+    reader_ready: bool,
+    reader_eof: bool,
+    retry_attempts: u32,
+    retry_at: Option<Instant>,
+    recovery_stable_at: Option<Instant>,
+    fatal_error: Option<String>,
+    clock_hold: bool,
     duration: f64,
     v_idx: usize,
     v_tb: f64,
@@ -276,7 +360,7 @@ struct Worker {
     last_v_pts: f64,
     last_shown_pts: f64,
 
-    a_streams: Vec<usize>,
+    a_streams: Vec<AudioStreamMeta>,
     a_idx: usize,
     a_decoder: Option<codec::decoder::Audio>,
     a_tb: f64,
@@ -301,7 +385,8 @@ struct Worker {
     rate: f32,
 
     eof: bool,
-    flushed: bool,
+    v_flushed: bool,
+    a_flushed: bool,
     prime_paused: bool,
     frame_seq: u64,
     seek_warn_seq: u64,
@@ -311,7 +396,7 @@ struct Worker {
 impl Worker {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        media: MediaSource,
+        sources: Vec<MediaSource>,
         start: f64,
         autoplay: bool,
         audio_track: usize,
@@ -320,20 +405,32 @@ impl Worker {
         shared: Arc<Shared>,
     ) -> Result<Self, String> {
         ffmpeg::init().map_err(|e| format!("FFmpeg 初始化失败：{e}"))?;
-        let input = match &media.location {
-            MediaLocation::Local(path) => {
-                format::input(path).map_err(|e| format!("无法打开 {}：{e}", path.display()))?
+        let mut last_open_error = String::new();
+        let mut opened: Option<(format::context::Input, usize, Arc<AtomicBool>)> = None;
+        for (idx, source) in sources.iter().enumerate() {
+            if open_abort.load(Ordering::Relaxed) {
+                return Err("已取消打开媒体".to_owned());
             }
-            MediaLocation::Remote(_) => media_source::open_input(
-                &media,
-                media_source::DEFAULT_REMOTE_TIMEOUT,
-                Some(open_abort),
-            )?,
+            let abort = Arc::new(AtomicBool::new(false));
+            match open_media_input(source, open_abort.clone(), abort.clone()) {
+                Ok(input) => {
+                    opened = Some((input, idx, abort));
+                    break;
+                }
+                Err(err) => last_open_error = err,
+            }
+        }
+        let Some((input, source_idx, initial_abort)) = opened else {
+            return Err(if last_open_error.is_empty() {
+                "没有可用的媒体来源".to_owned()
+            } else {
+                last_open_error
+            });
         };
         let mut duration = input.duration() as f64 / 1_000_000.0;
 
-        let mut video: Option<(usize, f64, codec::decoder::Video, Vec<u8>)> = None;
-        let mut audio_indices = Vec::new();
+        let mut video: Option<(usize, f64, codec::decoder::Video)> = None;
+        let mut audio_meta = Vec::new();
         for stream in input.streams() {
             let idx = stream.index();
             let tb = stream.time_base();
@@ -358,16 +455,19 @@ impl Worker {
                                     duration = d;
                                 }
                             }
-                            let meta = vec![];
-                            video = Some((idx, seconds, dec, meta));
+                            video = Some((idx, seconds, dec));
                         }
                     }
                 }
-                media::Type::Audio => audio_indices.push(idx),
+                media::Type::Audio => audio_meta.push(AudioStreamMeta {
+                    index: idx,
+                    tb: seconds,
+                    params: stream.parameters(),
+                }),
                 _ => {}
             }
         }
-        let (v_idx, v_tb, v_decoder, _) =
+        let (v_idx, v_tb, v_decoder) =
             video.ok_or_else(|| "文件里没有可播放的视频画面".to_owned())?;
 
         let src_w = v_decoder.width();
@@ -384,8 +484,25 @@ impl Worker {
         )
         .map_err(|e| format!("无法创建 RGBA 缩放器：{e}"))?;
 
+        let (event_tx, event_rx) = mpsc::channel();
         let mut worker = Self {
-            input,
+            sources,
+            source_idx,
+            cancel: open_abort,
+            reader_abort: Arc::new(AtomicBool::new(false)),
+            reader_handle: None,
+            v_rx: None,
+            a_rx: None,
+            event_tx,
+            event_rx,
+            read_generation: 0,
+            reader_ready: false,
+            reader_eof: false,
+            retry_attempts: 0,
+            retry_at: None,
+            recovery_stable_at: None,
+            fatal_error: None,
+            clock_hold: true,
             duration: if duration.is_finite() && duration > 0.0 {
                 duration
             } else {
@@ -401,7 +518,7 @@ impl Worker {
             video_q: VecDeque::new(),
             last_v_pts: 0.0,
             last_shown_pts: -1.0,
-            a_streams: audio_indices,
+            a_streams: audio_meta,
             a_idx: audio_track,
             a_decoder: None,
             a_tb: 1.0 / 48_000.0,
@@ -427,7 +544,8 @@ impl Worker {
                 1.0
             },
             eof: false,
-            flushed: false,
+            v_flushed: false,
+            a_flushed: false,
             prime_paused: true,
             frame_seq: 0,
             seek_warn_seq: 0,
@@ -436,10 +554,16 @@ impl Worker {
         worker.audio_out = worker.start_audio();
         worker.select_audio_decoder(audio_track);
         worker.audio_base = worker.shared.played_frames.load(Ordering::Relaxed);
-        worker.shared.playing.store(autoplay, Ordering::Relaxed);
-        if start > 0.0 {
-            worker.perform_seek(start);
-        }
+        // 起播先进入重新缓冲（clock_hold）；音频输出等缓冲达标后再放开，避免预卷期间
+        // 音频回调提前消耗 ring 造成音画起点错位。
+        worker.shared.playing.store(false, Ordering::Relaxed);
+        let initial_source = worker.sources[worker.source_idx].clone();
+        worker.spawn_reader(
+            Some(input),
+            initial_source,
+            start.max(0.0),
+            Some(initial_abort),
+        );
         worker.update_status();
         Ok(worker)
     }
@@ -536,6 +660,9 @@ impl Worker {
     }
 
     fn current_clock(&self) -> f64 {
+        if self.clock_hold {
+            return self.clock_base.max(0.0);
+        }
         let position = if self.use_audio_clock() {
             let played = self.shared.played_frames.load(Ordering::Relaxed);
             let base = self.audio_base_frames();
@@ -587,15 +714,10 @@ impl Worker {
             return;
         }
         let ordinal = ordinal.min(self.a_streams.len() - 1);
-        let stream_idx = self.a_streams[ordinal];
         self.a_idx = ordinal;
-        let Some(stream) = self.input.streams().nth(stream_idx) else {
-            return;
-        };
-        let tb = stream.time_base();
-        self.a_tb = tb.numerator() as f64 / tb.denominator().max(1) as f64;
-        let params = stream.parameters();
-        let Ok(ctx) = codec::context::Context::from_parameters(params) else {
+        let meta = &self.a_streams[ordinal];
+        self.a_tb = meta.tb;
+        let Ok(ctx) = codec::context::Context::from_parameters(meta.params.clone()) else {
             return;
         };
         let Ok(dec) = ctx.decoder().audio() else {
@@ -615,16 +737,21 @@ impl Worker {
         self.rebuild_resampler();
     }
 
-    fn perform_seek(&mut self, target: f64) {
+    fn request_seek(&mut self, target: f64) {
         let target = target.clamp(0.0, self.duration.max(0.0));
-        let ts = (target * 1_000_000.0) as i64;
-        if let Err(err) = self.input.seek(ts, ..) {
-            // 远程流可能不支持快速定位（或尚未缓冲完成）：记录提示，继续按顺序读取到目标位置。
-            self.seek_warn_seq = self.seek_warn_seq.wrapping_add(1);
-            if let Ok(mut status) = self.shared.status.lock() {
-                status.seek_warning = Some((self.seek_warn_seq, err.to_string()));
-            }
-        }
+        self.retry_attempts = 0;
+        self.retry_at = None;
+        self.recovery_stable_at = None;
+        self.fatal_error = None;
+        self.prepare_rebuffer(target);
+        let source = self.sources[self.source_idx].clone();
+        self.spawn_reader(None, source, target, None);
+    }
+
+    /// 清空缓冲与解码器并进入「等待新读取线程供包」状态；播放时钟暂停在 target。
+    fn prepare_rebuffer(&mut self, target: f64) {
+        self.stop_reader();
+        self.retry_at = None;
         self.v_decoder.flush();
         if let Some(dec) = self.a_decoder.as_mut() {
             dec.flush();
@@ -636,14 +763,80 @@ impl Worker {
         self.last_v_pts = target;
         self.last_shown_pts = target;
         self.eof = false;
-        self.flushed = false;
+        self.v_flushed = false;
+        self.a_flushed = false;
+        self.reader_eof = false;
         self.clock_base = target;
         self.anchor = Instant::now();
         self.audio_base = self.shared.played_frames.load(Ordering::Relaxed);
+        self.clock_hold = true;
         self.prime_paused = true;
         self.rebuild_resampler();
-        if self.playing {
-            self.shared.playing.store(true, Ordering::Relaxed);
+        // 缓冲期间停止音频回调消费 ring，待 maybe_release_clock 释放时钟时再恢复。
+        self.shared.playing.store(false, Ordering::Relaxed);
+        if let Ok(mut status) = self.shared.status.lock() {
+            status.finished = false;
+        }
+    }
+
+    fn stop_reader(&mut self) {
+        // 先丢弃接收端：读取线程可能正阻塞在有界通道 send 上，接收端释放后其 send 会立即失败退出。
+        self.v_rx = None;
+        self.a_rx = None;
+        self.reader_abort.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = handle.join();
+        }
+        self.reader_ready = false;
+    }
+
+    fn spawn_reader(
+        &mut self,
+        existing: Option<format::context::Input>,
+        source: MediaSource,
+        target: f64,
+        abort: Option<Arc<AtomicBool>>,
+    ) {
+        let (v_tx, v_rx) = mpsc::sync_channel::<TaggedPacket>(VIDEO_PACKET_BUFFER);
+        let (a_tx, a_rx) = mpsc::sync_channel::<TaggedPacket>(AUDIO_PACKET_BUFFER);
+        self.v_rx = Some(v_rx);
+        self.a_rx = Some(a_rx);
+        self.read_generation = self.read_generation.wrapping_add(1);
+        let generation = self.read_generation;
+        let abort = abort.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        self.reader_abort = abort.clone();
+        self.reader_ready = false;
+        self.reader_eof = false;
+        let v_idx = self.v_idx;
+        let audio_indices: Vec<usize> = if self.a_decoder.is_some() {
+            self.a_streams.iter().map(|meta| meta.index).collect()
+        } else {
+            Vec::new()
+        };
+        let cancel = self.cancel.clone();
+        let event_tx = self.event_tx.clone();
+        let handle = thread::Builder::new()
+            .name("shutter-reader".to_owned())
+            .spawn(move || {
+                reader_loop(
+                    existing,
+                    source,
+                    target,
+                    v_idx,
+                    audio_indices,
+                    generation,
+                    abort,
+                    cancel,
+                    v_tx,
+                    a_tx,
+                    event_tx,
+                );
+            });
+        match handle {
+            Ok(handle) => self.reader_handle = Some(handle),
+            Err(err) => {
+                self.fatal_error = Some(format!("无法启动媒体读取线程：{err}"));
+            }
         }
     }
 
@@ -663,8 +856,7 @@ impl Worker {
                 self.clock_base = 0.0;
                 self.audio_base = self.shared.played_frames.load(Ordering::Relaxed);
                 self.playing = true;
-                self.shared.playing.store(true, Ordering::Relaxed);
-                self.perform_seek(0.0);
+                self.request_seek(0.0);
                 if let Ok(mut status) = self.shared.status.lock() {
                     status.finished = false;
                 }
@@ -677,7 +869,9 @@ impl Worker {
             self.anchor = Instant::now();
             self.audio_base = self.shared.played_frames.load(Ordering::Relaxed);
             self.playing = true;
-            self.shared.playing.store(true, Ordering::Relaxed);
+            self.shared
+                .playing
+                .store(!self.clock_hold, Ordering::Relaxed);
         }
     }
 
@@ -687,7 +881,7 @@ impl Worker {
         }
         let now = self.current_clock();
         self.rate = rate;
-        self.perform_seek(now);
+        self.request_seek(now);
     }
 
     fn handle_commands(&mut self, rx: &Receiver<Command>) -> bool {
@@ -696,7 +890,7 @@ impl Worker {
                 Ok(Command::Play(play)) => self.set_playing(play),
                 Ok(Command::Seek(pos)) => {
                     let target = pos.clamp(0.0, self.duration.max(0.0));
-                    self.perform_seek(target);
+                    self.request_seek(target);
                 }
                 Ok(Command::SetRate(rate)) => self.set_rate(rate),
                 Ok(Command::SetVolume(v)) => {
@@ -708,7 +902,7 @@ impl Worker {
                     if track < self.a_streams.len() && track != self.a_idx {
                         let now = self.current_clock();
                         self.select_audio_decoder(track);
-                        self.perform_seek(now);
+                        self.request_seek(now);
                     }
                 }
                 Ok(Command::Shutdown) => return true,
@@ -725,6 +919,33 @@ impl Worker {
             if self.handle_commands(&rx) {
                 break;
             }
+            self.poll_reader_events();
+            if let Some(message) = self.fatal_error.clone() {
+                self.shared.playing.store(false, Ordering::Relaxed);
+                if let Ok(mut status) = self.shared.status.lock() {
+                    status.playing = false;
+                    status.error = Some(message);
+                }
+                break;
+            }
+            if let Some(at) = self.recovery_stable_at {
+                if Instant::now() >= at {
+                    self.retry_attempts = 0;
+                    self.recovery_stable_at = None;
+                }
+            }
+            if let Some(at) = self.retry_at {
+                if Instant::now() >= at {
+                    self.retry_at = None;
+                    let target = self.clock_base;
+                    let source = self.sources[self.source_idx].clone();
+                    self.spawn_reader(None, source, target, None);
+                } else {
+                    self.update_status();
+                    thread::sleep(Duration::from_millis(4));
+                    continue;
+                }
+            }
             if !self.playing {
                 if self.prime_paused {
                     self.prime_frame();
@@ -736,6 +957,7 @@ impl Worker {
             }
             self.watch_audio_clock();
             self.fill_queues();
+            self.maybe_release_clock();
             let clock = self.current_clock();
             // 到点就发布最新画面帧。
             while let Some(front) = self.video_q.front() {
@@ -752,6 +974,7 @@ impl Worker {
                 && (self.duration <= 0.0 || clock >= self.duration - 0.03)
             {
                 self.clock_base = self.duration.max(0.0);
+                self.clock_hold = true;
                 self.playing = false;
                 self.shared.playing.store(false, Ordering::Relaxed);
                 if let Ok(mut status) = self.shared.status.lock() {
@@ -765,23 +988,127 @@ impl Worker {
             self.update_status();
             thread::sleep(Duration::from_millis(4));
         }
+        self.stop_reader();
         self.shared.playing.store(false, Ordering::Relaxed);
         if let Ok(mut status) = self.shared.status.lock() {
             status.playing = false;
         }
     }
 
+    fn poll_reader_events(&mut self) {
+        loop {
+            match self.event_rx.try_recv() {
+                Ok(ReaderEvent::Opened {
+                    generation,
+                    warning,
+                }) => {
+                    if generation != self.read_generation {
+                        continue;
+                    }
+                    self.reader_ready = true;
+                    if let Some(err) = warning {
+                        self.seek_warn_seq = self.seek_warn_seq.wrapping_add(1);
+                        if let Ok(mut status) = self.shared.status.lock() {
+                            status.seek_warning = Some((self.seek_warn_seq, err));
+                        }
+                    }
+                    if self.retry_attempts > 0 {
+                        self.recovery_stable_at = Some(Instant::now() + RECONNECT_STABLE_AFTER);
+                    }
+                }
+                Ok(ReaderEvent::Eof { generation }) => {
+                    if generation == self.read_generation {
+                        self.reader_eof = true;
+                    }
+                }
+                Ok(ReaderEvent::Error {
+                    generation,
+                    message,
+                }) => {
+                    if generation != self.read_generation {
+                        continue;
+                    }
+                    self.schedule_recovery(Some(message));
+                }
+                Ok(ReaderEvent::OpenFailed {
+                    generation,
+                    message,
+                }) => {
+                    if generation != self.read_generation {
+                        continue;
+                    }
+                    self.schedule_recovery(Some(message));
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    /// 读到错误或断流时清空缓冲，延迟后从当前时钟位置重连（多来源时轮换到下一个镜像）。
+    fn schedule_recovery(&mut self, reason: Option<String>) {
+        if self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.retry_attempts >= MAX_RECONNECT_ATTEMPTS {
+            self.fatal_error = Some(reason.unwrap_or_else(|| "媒体读取中断".to_owned()));
+            self.clock_hold = true;
+            return;
+        }
+        if self.sources.len() > 1 {
+            self.source_idx = (self.source_idx + 1) % self.sources.len();
+        }
+        self.retry_attempts += 1;
+        let delay = Duration::from_millis(300u64 << (self.retry_attempts - 1).min(3));
+        let target = self.current_clock();
+        self.prepare_rebuffer(target);
+        self.retry_at = Some(Instant::now() + delay);
+    }
+
+    fn ring_target_len(&self) -> usize {
+        let rate = self.rate.max(0.1) as f64;
+        (self.out_rate as f64 * 2.0 * AUDIO_TARGET_SECS / rate) as usize
+    }
+
+    /// 重新缓冲（起播 / seek / 断流重连）后开始播放的时机：音频缓冲达到目标，
+    /// 或无音频时已有可展示的视频帧，避免网络尚不稳定就释放时钟造成画面反复停顿。
+    fn maybe_release_clock(&mut self) {
+        if !self.clock_hold || !self.playing || self.retry_at.is_some() {
+            return;
+        }
+        let ring_len = self.shared.ring.lock().map(|r| r.len()).unwrap_or(0);
+        let audio_ready = self.a_decoder.is_some() && ring_len >= self.ring_target_len();
+        let video_ready = self.a_decoder.is_none() && !self.video_q.is_empty();
+        let stalled_too_long = self.anchor.elapsed() > Duration::from_secs(2)
+            && self.reader_ready
+            && !self.video_q.is_empty();
+        if audio_ready || video_ready || stalled_too_long {
+            self.clock_hold = false;
+            self.anchor = Instant::now();
+            self.audio_base = self.shared.played_frames.load(Ordering::Relaxed);
+            self.prime_paused = false;
+            if self.playing {
+                self.shared.playing.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn prime_frame(&mut self) {
         // 暂停态（打开 / seek 后）：解到目标时间点附近并发布最近的一帧作为静帧。
+        if !self.reader_ready {
+            return;
+        }
         let mut guard = 0;
         while !self.eof && guard < 1500 {
             let reached = self.video_q.iter().any(|f| f.pts >= self.clock_base - 0.04);
             if reached {
                 break;
             }
-            self.pump_once();
-            guard += 1;
+            match self.pump_once() {
+                PumpResult::Progress => guard += 1,
+                PumpResult::NeedData | PumpResult::Eof => break,
+            }
         }
+        let reached = self.video_q.iter().any(|f| f.pts >= self.clock_base - 0.04);
         let mut chosen: Option<DecodedVideo> = None;
         while let Some(front) = self.video_q.pop_front() {
             if front.pts <= self.clock_base + 0.025 {
@@ -791,12 +1118,15 @@ impl Worker {
                 break;
             }
         }
+        if chosen.is_none() && (reached || self.eof) && !self.video_q.is_empty() {
+            chosen = self.video_q.pop_front();
+        }
         if let Some(frame_data) = chosen {
             self.publish_frame(frame_data);
-        } else if let Some(front) = self.video_q.pop_front() {
-            self.publish_frame(front);
+            self.prime_paused = false;
+        } else if self.eof {
+            self.prime_paused = false;
         }
-        self.prime_paused = false;
     }
 
     fn publish_frame(&mut self, mut frame_data: DecodedVideo) {
@@ -821,55 +1151,110 @@ impl Worker {
         while guard < 64 {
             guard += 1;
             let ring_len = self.shared.ring.lock().map(|r| r.len()).unwrap_or(0);
-            let ring_target = (self.out_rate as f64 * AUDIO_TARGET_SECS * 2.0) as usize;
-            let video_need = self.video_q.len() < 2;
-            let audio_need = self.a_decoder.is_some() && ring_len < ring_target;
+            let video_need = self.video_q.len() < VIDEO_FRAME_BUFFER;
+            let audio_need = self.a_decoder.is_some() && ring_len < self.ring_target_len();
             if !video_need && !audio_need {
                 break;
             }
-            if self.pump_once() {
-                break;
+            match self.pump_once() {
+                PumpResult::Progress => {}
+                PumpResult::NeedData | PumpResult::Eof => break,
             }
         }
     }
 
-    /// 读一个包并送给对应解码器；返回是否已到 EOF。
-    fn pump_once(&mut self) -> bool {
-        if self.eof && self.video_q.len() > 4 {
-            return true;
+    /// 从读取线程的压缩包队列各取至多一个包送给对应解码器，并回填已解码帧/采样。
+    /// 绝不在这里阻塞等待网络，也不会为了补音频而无限解码视频并丢弃画面帧。
+    fn pump_once(&mut self) -> PumpResult {
+        if self.eof {
+            return PumpResult::Eof;
         }
-        let next = {
-            let mut packets = self.input.packets();
-            packets.next().map(|(s, p)| (s.index(), p))
-        };
-        let Some((index, packet)) = next else {
-            if !self.flushed {
+        let ring_len = self.shared.ring.lock().map(|r| r.len()).unwrap_or(0);
+        let need_v = self.video_q.len() < VIDEO_FRAME_BUFFER;
+        let need_a = self.a_decoder.is_some() && ring_len < self.ring_target_len();
+        if !need_v && !need_a {
+            return PumpResult::NeedData;
+        }
+        let mut progressed = false;
+
+        if need_v {
+            let received = loop {
+                let Some(rx) = self.v_rx.as_ref() else {
+                    break None;
+                };
+                match rx.try_recv() {
+                    Ok(tagged) if tagged.generation == self.read_generation => {
+                        break Some(tagged);
+                    }
+                    Ok(_) => continue,
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break None,
+                }
+            };
+            if let Some(tagged) = received {
+                if self.v_decoder.send_packet(&tagged.packet).is_ok() {
+                    self.drain_video();
+                }
+                progressed = true;
+            }
+        }
+
+        if need_a {
+            let target_stream = self.a_streams.get(self.a_idx).map(|meta| meta.index);
+            let received = loop {
+                let Some(rx) = self.a_rx.as_ref() else {
+                    break None;
+                };
+                match rx.try_recv() {
+                    Ok(tagged) if tagged.generation == self.read_generation => {
+                        let is_target =
+                            target_stream.is_some_and(|idx| tagged.packet.stream() == idx);
+                        if is_target {
+                            break Some(tagged.packet);
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break None,
+                }
+            };
+            if let Some(packet) = received {
+                if let Some(dec) = self.a_decoder.as_mut() {
+                    if dec.send_packet(&packet).is_ok() {
+                        self.drain_audio();
+                    }
+                }
+                progressed = true;
+            }
+        }
+
+        if progressed {
+            return PumpResult::Progress;
+        }
+
+        if self.reader_eof {
+            let mut flushed_any = false;
+            if need_v && !self.v_flushed {
                 let _ = self.v_decoder.send_eof();
                 self.drain_video();
+                self.v_flushed = true;
+                flushed_any = true;
+            }
+            if need_a && !self.a_flushed {
                 if let Some(dec) = self.a_decoder.as_mut() {
                     let _ = dec.send_eof();
                 }
                 self.drain_audio();
-                self.flushed = true;
-            } else {
-                self.drain_video();
-                self.drain_audio();
+                self.a_flushed = true;
+                flushed_any = true;
             }
-            self.eof = true;
-            return true;
-        };
-        if index == self.v_idx {
-            if self.v_decoder.send_packet(&packet).is_ok() {
-                self.drain_video();
+            if self.v_flushed && (self.a_decoder.is_none() || self.a_flushed) {
+                self.eof = true;
+                return PumpResult::Eof;
             }
-        } else if let Some(dec) = self.a_decoder.as_mut() {
-            if Some(index) == self.a_streams.get(self.a_idx).copied()
-                && dec.send_packet(&packet).is_ok()
-            {
-                self.drain_audio();
+            if flushed_any {
+                return PumpResult::Progress;
             }
         }
-        false
+        PumpResult::NeedData
     }
 
     fn drain_video(&mut self) {
@@ -908,10 +1293,6 @@ impl Worker {
                 height: h as u32,
                 rgba,
             });
-            // 有界队列：积压超过 10 帧时丢弃最旧的未展示帧（暂停态向下一个时间点 seek 时尤其需要）。
-            while self.video_q.len() > 10 {
-                self.video_q.pop_front();
-            }
         }
     }
 
@@ -922,6 +1303,8 @@ impl Worker {
         let Some(resampler) = self.resampler.as_mut() else {
             return;
         };
+        let max_len =
+            (self.out_rate as f64 * 2.0 * AUDIO_MAX_SECS / self.rate.max(0.1) as f64) as usize;
         let mut af = frame::Audio::empty();
         let mut guard = 0;
         while guard < 32 && dec.receive_frame(&mut af).is_ok() {
@@ -942,11 +1325,127 @@ impl Worker {
             let samples = unsafe { std::slice::from_raw_parts(ptr, n) };
             if let Ok(mut ring) = self.shared.ring.lock() {
                 ring.extend(samples.iter().copied());
-                let max_len = (self.out_rate as f64 * AUDIO_MAX_SECS * 2.0) as usize;
                 while ring.len() > max_len {
                     ring.pop_front();
                 }
             }
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop_reader();
+    }
+}
+
+enum PumpResult {
+    Progress,
+    NeedData,
+    Eof,
+}
+
+fn open_media_input(
+    source: &MediaSource,
+    cancel: Arc<AtomicBool>,
+    abort: Arc<AtomicBool>,
+) -> Result<format::context::Input, String> {
+    match &source.location {
+        MediaLocation::Local(path) => {
+            format::input(path).map_err(|e| format!("无法打开 {}：{e}", path.display()))
+        }
+        MediaLocation::Remote(_) => media_source::open_input_with_abort(
+            source,
+            media_source::DEFAULT_REMOTE_TIMEOUT,
+            Some(cancel),
+            Some(abort),
+        ),
+    }
+}
+
+/// 独立读取线程：只负责从 FFmpeg 拉包并按视频/音频分流进有界压缩包队列。
+/// 读取错误不会再被误判成 EOF；出错或断开时通过事件通知 Worker 重新打开/续播。
+#[allow(clippy::too_many_arguments)]
+fn reader_loop(
+    existing: Option<format::context::Input>,
+    source: MediaSource,
+    target: f64,
+    v_idx: usize,
+    audio_indices: Vec<usize>,
+    generation: u64,
+    abort: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    v_tx: SyncSender<TaggedPacket>,
+    a_tx: SyncSender<TaggedPacket>,
+    event_tx: Sender<ReaderEvent>,
+) {
+    let mut input = match existing {
+        Some(input) => input,
+        None => {
+            if abort.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            match open_media_input(&source, cancel.clone(), abort.clone()) {
+                Ok(input) => input,
+                Err(message) => {
+                    let _ = event_tx.send(ReaderEvent::OpenFailed {
+                        generation,
+                        message,
+                    });
+                    return;
+                }
+            }
+        }
+    };
+    let mut warning = None;
+    if target > 0.0 {
+        let ts = (target.clamp(0.0, 1e9) * 1_000_000.0) as i64;
+        if let Err(err) = input.seek(ts, ..) {
+            warning = Some(err.to_string());
+        }
+    }
+    let _ = event_tx.send(ReaderEvent::Opened {
+        generation,
+        warning,
+    });
+
+    let mut invalid_streak = 0u32;
+    loop {
+        if abort.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut packet = Packet::empty();
+        match packet.read(&mut input) {
+            Ok(()) => invalid_streak = 0,
+            Err(ffmpeg::Error::Eof) => {
+                let _ = event_tx.send(ReaderEvent::Eof { generation });
+                return;
+            }
+            Err(ffmpeg::Error::InvalidData) if invalid_streak < 64 => {
+                // 偶发坏包/截断包：跳过继续读，不把整条流当作 EOF。
+                invalid_streak += 1;
+                continue;
+            }
+            Err(err) => {
+                if abort.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = event_tx.send(ReaderEvent::Error {
+                    generation,
+                    message: format!("读取媒体流失败：{err}"),
+                });
+                return;
+            }
+        }
+        let index = packet.stream();
+        if index == v_idx {
+            if v_tx.send(TaggedPacket { generation, packet }).is_err() {
+                return;
+            }
+        } else if audio_indices.contains(&index)
+            && a_tx.send(TaggedPacket { generation, packet }).is_err()
+        {
+            return;
         }
     }
 }

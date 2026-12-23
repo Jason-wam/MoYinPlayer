@@ -3,7 +3,13 @@
 //! 同时服务 Bilibili 在线弹幕与本地外挂 XML 弹幕。弹幕按时间点（毫秒）排序后
 //! 由放映框逐帧按当前播放位置绘制，因而暂停、拖动进度与倍速都会天然同步。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
+
+/// 弹幕内容版本号来源：全局递增，保证不同 `DanmakuState` 实例（如测试或重新构建的状态）
+/// 即使经历相同的装载次数也不会复用旧缓存的版本号。
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 pub const DANMAKU_OPACITY_MIN: u8 = 20;
 pub const DANMAKU_FONT_LABELS: [&str; 3] = ["小", "标准", "大"];
@@ -155,6 +161,8 @@ pub struct DanmakuState {
     pub items: Vec<DanmakuItem>,
     pub loading: bool,
     pub failed: bool,
+    /// 弹幕内容版本号：数据装载 / 清空时取新的全局版本号，供渲染层缓存稳定轨道与文本排版。
+    pub revision: u64,
 }
 
 impl Default for DanmakuState {
@@ -166,16 +174,22 @@ impl Default for DanmakuState {
             items: Vec::new(),
             loading: false,
             failed: false,
+            revision: 0,
         }
     }
 }
 
 impl DanmakuState {
+    fn bump_revision(&mut self) {
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// 开始为某部影片准备弹幕；只有切换影片时才清空旧数据。
     pub fn begin(&mut self, film_id: &str) {
         if self.film_id.as_deref() != Some(film_id) {
             self.film_id = Some(film_id.to_owned());
             self.items.clear();
+            self.bump_revision();
         }
         self.loading = true;
         self.failed = false;
@@ -190,6 +204,7 @@ impl DanmakuState {
         self.items = items;
         self.loading = false;
         self.failed = false;
+        self.bump_revision();
     }
 
     /// 标记某部影片的弹幕加载失败（不反复自动重试）。
@@ -207,6 +222,7 @@ impl DanmakuState {
         self.items.clear();
         self.loading = false;
         self.failed = false;
+        self.bump_revision();
     }
 
     /// 当前是否已为 `film_id` 完成加载（成功或失败都不再自动重试）。

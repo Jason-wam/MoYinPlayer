@@ -953,8 +953,9 @@ impl ShutterApp {
                 return;
             };
             if let Some(play) = bilibili_model::cached_play(&bvid) {
-                if let Some(source) = play.primary_source() {
-                    self.start_bilibili_engine(source);
+                let sources = play.stream_sources();
+                if let Some((primary, fallbacks)) = sources.split_first() {
+                    self.start_bilibili_engine(primary.clone(), fallbacks.to_vec());
                     return;
                 }
             }
@@ -977,8 +978,9 @@ impl ShutterApp {
                 return;
             };
             if let Some(play) = douyin_model::cached_play(&aweme_id) {
-                if let Some(source) = play.primary_source() {
-                    self.start_douyin_engine(source);
+                let sources = play.stream_sources();
+                if let Some((primary, fallbacks)) = sources.split_first() {
+                    self.start_douyin_engine(primary.clone(), fallbacks.to_vec());
                     return;
                 }
             }
@@ -1442,11 +1444,12 @@ impl ShutterApp {
         }
     }
 
-    fn start_bilibili_engine(&mut self, source: MediaSource) {
+    fn start_bilibili_engine(&mut self, source: MediaSource, fallbacks: Vec<MediaSource>) {
         self.stop_engine();
         self.engine_error_notified = None;
-        let engine = MediaEngine::open_source(
+        let engine = MediaEngine::open_source_with_fallbacks(
             source,
+            fallbacks,
             self.state.position,
             self.state.playing,
             self.state.audio_track,
@@ -1575,8 +1578,9 @@ impl ShutterApp {
                     }
                 }
                 if self.state.playing {
-                    if let Some(source) = resolved.play.primary_source() {
-                        self.start_bilibili_engine(source);
+                    let sources = resolved.play.stream_sources();
+                    if let Some((primary, fallbacks)) = sources.split_first() {
+                        self.start_bilibili_engine(primary.clone(), fallbacks.to_vec());
                         self.toast("正在播放 Bilibili 视频", ctx);
                     } else {
                         self.state.playing = false;
@@ -2017,11 +2021,12 @@ impl ShutterApp {
         }
     }
 
-    fn start_douyin_engine(&mut self, source: MediaSource) {
+    fn start_douyin_engine(&mut self, source: MediaSource, fallbacks: Vec<MediaSource>) {
         self.stop_engine();
         self.engine_error_notified = None;
-        let engine = MediaEngine::open_source(
+        let engine = MediaEngine::open_source_with_fallbacks(
             source,
+            fallbacks,
             self.state.position,
             self.state.playing,
             self.state.audio_track,
@@ -2205,8 +2210,9 @@ impl ShutterApp {
                     );
                 }
                 if self.state.playing {
-                    if let Some(source) = resolved.play.primary_source() {
-                        self.start_douyin_engine(source);
+                    let sources = resolved.play.stream_sources();
+                    if let Some((primary, fallbacks)) = sources.split_first() {
+                        self.start_douyin_engine(primary.clone(), fallbacks.to_vec());
                         self.toast("正在播放抖音视频", ctx);
                     } else {
                         self.state.playing = false;

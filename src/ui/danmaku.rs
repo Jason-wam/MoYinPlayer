@@ -3,8 +3,12 @@
 //! 弹幕位置完全由 `position` 推导，不保存动画进度，因此暂停会冻结、拖动进度会立即
 //! 跳到对应时间点、倍速播放也会自然跟随。所有坐标都按放映框尺寸缩放，宽屏与窄屏
 //! 布局使用同一套轨道算法。
+//!
+//! 优化：按弹幕数据版本与画面几何缓存一套「稳定轨道方案」——每条弹幕的轨道在数据
+//! 装载时按全局时间顺序一次性分配，旧弹幕滚出 / 过期后不会让仍在画面内的弹幕跳轨；
+//! 同时按需缓存每条弹幕的文本排版（galley），阴影与正文共用同一份排版结果。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{Color32, FontId, Painter, Pos2, Rect};
 
@@ -18,6 +22,127 @@ const FIXED_LANES: usize = 2;
 const MAX_SCROLL_LANES: usize = 10;
 const MIN_FONT: f32 = 11.0;
 const MAX_DISPLAY_CHARS: usize = 80;
+
+/// 单条弹幕的稳定排版方案：文本、字号、轨道与占位宽度只在弹幕数据或几何变化时计算一次。
+struct PlannedDanmaku {
+    text: String,
+    font_size: f32,
+    lane: usize,
+    est_w: f32,
+    travel: f32,
+    /// 延迟生成的文本排版缓存（占位色）；实际绘制时分别套用弹幕颜色与阴影颜色。
+    galley: Option<Arc<eframe::egui::Galley>>,
+}
+
+struct DanmakuPlan {
+    revision: u64,
+    film_id: Option<String>,
+    frame_w_bits: u32,
+    frame_h_bits: u32,
+    scale_bits: u32,
+    show_scrolling: bool,
+    show_top: bool,
+    show_bottom: bool,
+    plans: Vec<Option<PlannedDanmaku>>,
+}
+
+impl DanmakuPlan {
+    fn matches(&self, state: &DanmakuState, frame: Rect, scale: f32) -> bool {
+        self.revision == state.revision
+            && self.film_id == state.film_id
+            && self.frame_w_bits == frame.width().to_bits()
+            && self.frame_h_bits == frame.height().to_bits()
+            && self.scale_bits == scale.to_bits()
+            && self.show_scrolling == state.settings.show_scrolling
+            && self.show_top == state.settings.show_top
+            && self.show_bottom == state.settings.show_bottom
+    }
+
+    fn build(
+        state: &DanmakuState,
+        frame: Rect,
+        scale: f32,
+        lane_h: f32,
+        scroll_lanes: usize,
+    ) -> Self {
+        let speed = ((frame.width() + 160.0) / SCROLL_BASE_SECONDS).max(120.0);
+        let speed64 = f64::from(speed);
+        let mut scroll_free = vec![f64::NEG_INFINITY; scroll_lanes];
+        let mut top_free = [f64::NEG_INFINITY; FIXED_LANES];
+        let mut bottom_free = [f64::NEG_INFINITY; FIXED_LANES];
+        let mut plans = Vec::with_capacity(state.items.len());
+        for item in &state.items {
+            let planned = if !state.settings.allows(item) {
+                None
+            } else {
+                let text = display_text(&item.text);
+                if text.is_empty() {
+                    None
+                } else {
+                    let font_size = scaled_font(item.size, scale, lane_h);
+                    let t0 = f64::from(item.time_ms) / 1000.0;
+                    if item.is_top() {
+                        top_free.iter().position(|free| *free <= t0).map(|lane| {
+                            top_free[lane] = t0 + FIXED_SECONDS;
+                            PlannedDanmaku {
+                                text,
+                                font_size,
+                                lane,
+                                est_w: 0.0,
+                                travel: 0.0,
+                                galley: None,
+                            }
+                        })
+                    } else if item.is_bottom() {
+                        bottom_free.iter().position(|free| *free <= t0).map(|lane| {
+                            bottom_free[lane] = t0 + FIXED_SECONDS;
+                            PlannedDanmaku {
+                                text,
+                                font_size,
+                                lane,
+                                est_w: 0.0,
+                                travel: 0.0,
+                                galley: None,
+                            }
+                        })
+                    } else if item.is_scrolling() {
+                        let est_w = estimate_width(&text, font_size);
+                        let travel = (frame.width() + est_w + 40.0) / speed;
+                        scroll_free.iter().position(|free| *free <= t0).map(|lane| {
+                            scroll_free[lane] = t0 + f64::from(est_w + 26.0) / speed64;
+                            PlannedDanmaku {
+                                text,
+                                font_size,
+                                lane,
+                                est_w,
+                                travel,
+                                galley: None,
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                }
+            };
+            plans.push(planned);
+        }
+        Self {
+            revision: state.revision,
+            film_id: state.film_id.clone(),
+            frame_w_bits: frame.width().to_bits(),
+            frame_h_bits: frame.height().to_bits(),
+            scale_bits: scale.to_bits(),
+            show_scrolling: state.settings.show_scrolling,
+            show_top: state.settings.show_top,
+            show_bottom: state.settings.show_bottom,
+            plans,
+        }
+    }
+}
+
+/// 全局单份缓存（UI 单线程访问）：弹幕密集时避免每帧重新贪心分配轨道造成弹幕换轨跳动，
+/// 也避免每帧重复截断字符串、估算宽度与排版。
+static PLAN_CACHE: Mutex<Option<DanmakuPlan>> = Mutex::new(None);
 
 /// 在放映框内绘制当前时间点的弹幕。调用方需保证 `state.film_id` 与当前影片一致。
 pub fn draw(painter: &Painter, frame: Rect, position: f64, state: &DanmakuState) {
@@ -53,43 +178,72 @@ pub fn draw(painter: &Painter, frame: Rect, position: f64, state: &DanmakuState)
         return;
     }
 
+    let mut cache = match PLAN_CACHE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !cache
+        .as_ref()
+        .is_some_and(|plan| plan.matches(state, frame, scale))
+    {
+        *cache = Some(DanmakuPlan::build(
+            state,
+            frame,
+            scale,
+            lane_h,
+            scroll_lanes,
+        ));
+    }
+    let Some(plan) = cache.as_mut() else {
+        return;
+    };
+    if plan.plans.len() != state.items.len() {
+        return;
+    }
+
     let opacity = state.settings.opacity_f32();
     let text_alpha = (255.0 * opacity).round().clamp(0.0, 255.0) as u8;
     let shadow_alpha = (190.0 * opacity).round().clamp(0.0, 255.0) as u8;
     let clip = painter.with_clip_rect(frame.shrink(1.0));
-    let mut scroll_free = vec![f64::NEG_INFINITY; scroll_lanes];
-    let mut top_free = [f64::NEG_INFINITY; FIXED_LANES];
-    let mut bottom_free = [f64::NEG_INFINITY; FIXED_LANES];
 
-    for item in &state.items[lo..hi] {
-        if !state.settings.allows(item) {
+    for idx in lo..hi {
+        let item = &state.items[idx];
+        let Some(planned) = plan.plans[idx].as_mut() else {
             continue;
-        }
+        };
         let t0 = f64::from(item.time_ms) / 1000.0;
         let elapsed = position - t0;
         if elapsed < 0.0 {
             continue;
         }
-        let text = display_text(&item.text);
-        if text.is_empty() {
+        let visible = if item.is_top() || item.is_bottom() {
+            elapsed <= FIXED_SECONDS
+        } else {
+            item.is_scrolling() && elapsed <= f64::from(planned.travel)
+        };
+        if !visible {
             continue;
         }
-        let font_size = scaled_font(item.size, scale, lane_h);
+        let galley = if let Some(galley) = planned.galley.as_ref() {
+            galley.clone()
+        } else {
+            let galley = draw::layout(
+                painter,
+                &planned.text,
+                font(planned.font_size),
+                Color32::PLACEHOLDER,
+                0.0,
+            );
+            planned.galley = Some(galley.clone());
+            galley
+        };
         if item.is_top() {
-            if elapsed > FIXED_SECONDS {
-                continue;
-            }
-            let Some(lane) = top_free.iter().position(|free| *free <= t0) else {
-                continue;
-            };
-            top_free[lane] = t0 + FIXED_SECONDS;
-            let y = top_base + lane as f32 * lane_h;
+            let y = top_base + planned.lane as f32 * lane_h;
             draw_centered(
                 &clip,
                 frame,
                 y,
-                &text,
-                font_size,
+                &galley,
                 item.color,
                 text_alpha,
                 shadow_alpha,
@@ -97,50 +251,29 @@ pub fn draw(painter: &Painter, frame: Rect, position: f64, state: &DanmakuState)
             continue;
         }
         if item.is_bottom() {
-            if elapsed > FIXED_SECONDS {
-                continue;
-            }
-            let Some(lane) = bottom_free.iter().position(|free| *free <= t0) else {
-                continue;
-            };
-            bottom_free[lane] = t0 + FIXED_SECONDS;
-            let y = bottom_base - (lane + 1) as f32 * lane_h;
+            let y = bottom_base - (planned.lane + 1) as f32 * lane_h;
             draw_centered(
                 &clip,
                 frame,
                 y,
-                &text,
-                font_size,
+                &galley,
                 item.color,
                 text_alpha,
                 shadow_alpha,
             );
             continue;
         }
-        if !item.is_scrolling() {
-            continue;
-        }
-        let est_w = estimate_width(&text, font_size);
-        let travel = (frame.width() + est_w + 40.0) / speed;
-        if elapsed > f64::from(travel) {
-            continue;
-        }
-        let Some(lane) = scroll_free.iter().position(|free| *free <= t0) else {
-            continue;
-        };
-        scroll_free[lane] = t0 + f64::from(est_w + 26.0) / f64::from(speed);
         let x = if item.mode == 6 {
             // 逆向滚动：从左边缘外进入，向右移动。
-            frame.left() - est_w + elapsed as f32 * speed
+            frame.left() - planned.est_w + elapsed as f32 * speed
         } else {
             frame.right() - elapsed as f32 * speed
         };
-        let y = scroll_top + lane as f32 * lane_h + (lane_h - font_size) * 0.12;
+        let y = scroll_top + planned.lane as f32 * lane_h + (lane_h - planned.font_size) * 0.12;
         draw_comment(
             &clip,
             Pos2::new(x, y),
-            &text,
-            font_size,
+            &galley,
             item.color,
             text_alpha,
             shadow_alpha,
@@ -200,53 +333,42 @@ fn draw_centered(
     painter: &Painter,
     frame: Rect,
     y: f32,
-    text: &str,
-    font_size: f32,
+    galley: &Arc<eframe::egui::Galley>,
     rgb: u32,
     alpha: u8,
     shadow_alpha: u8,
 ) {
     let color = color_of(rgb, alpha);
-    let g = draw::layout(painter, text, font(font_size), color, 0.0);
-    let x = frame.center().x - g.size().x * 0.5;
-    draw_with_shadow(
-        painter,
-        Pos2::new(x, y),
-        text,
-        font_size,
-        color,
-        shadow_alpha,
-        g,
-    );
+    let x = frame.center().x - galley.size().x * 0.5;
+    draw_with_shadow(painter, Pos2::new(x, y), galley, color, shadow_alpha);
 }
 
 fn draw_comment(
     painter: &Painter,
     pos: Pos2,
-    text: &str,
-    font_size: f32,
+    galley: &Arc<eframe::egui::Galley>,
     rgb: u32,
     alpha: u8,
     shadow_alpha: u8,
 ) {
     let color = color_of(rgb, alpha);
-    let g = draw::layout(painter, text, font(font_size), color, 0.0);
-    draw_with_shadow(painter, pos, text, font_size, color, shadow_alpha, g);
+    draw_with_shadow(painter, pos, galley, color, shadow_alpha);
 }
 
 fn draw_with_shadow(
     painter: &Painter,
     pos: Pos2,
-    text: &str,
-    font_size: f32,
+    galley: &Arc<eframe::egui::Galley>,
     color: Color32,
     shadow_alpha: u8,
-    g: Arc<eframe::egui::Galley>,
 ) {
     let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha);
-    let sg = draw::layout(painter, text, font(font_size), shadow, 0.0);
-    painter.galley(pos + eframe::egui::Vec2::new(1.2, 1.2), sg, shadow);
-    painter.galley(pos, g, color);
+    painter.galley(
+        pos + eframe::egui::Vec2::new(1.2, 1.2),
+        galley.clone(),
+        shadow,
+    );
+    painter.galley(pos, galley.clone(), color);
 }
 
 /// 供测试或后续设置面板复用的弹幕条目判断：当前时间点是否处于可见范围。

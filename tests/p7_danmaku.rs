@@ -319,6 +319,8 @@ fn live_fetch_danmaku_sample() {
 
 mod ui {
     use super::*;
+    use std::sync::Mutex;
+
     use eframe::egui::epaint::Shape;
     use eframe::egui::{Context, Pos2, RawInput, Rect, Vec2};
 
@@ -377,8 +379,34 @@ mod ui {
         texts.iter().any(|text| text == needle)
     }
 
+    // 界面测试共用全局 PLAYER/片库状态，串行执行避免互相切换影片或弹幕开关。
+    static UI_LOCK: Mutex<()> = Mutex::new(());
+
+    fn text_y(
+        ctx: &Context,
+        assets: &Assets,
+        state: &mut PlaybackState,
+        time: f64,
+    ) -> Vec<(String, f32)> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| ui::show(ui, assets, state));
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos.y)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn danmaku_renders_tracks_position_and_respects_toggle() {
+        let _guard = UI_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         plugin::reset();
         if !plugin::is_enabled(SourceId::Bilibili) {
             plugin::toggle(SourceId::Bilibili);
@@ -462,6 +490,73 @@ mod ui {
         state.danmaku.film_id = Some("bili-OTHER".to_owned());
         let texts = render(&ctx, &assets, &mut state, 6.0);
         assert!(!has(&texts, "滚动弹幕"));
+
+        film::uninstall_source_library(SourceId::Bilibili);
+        plugin::reset();
+    }
+
+    #[test]
+    fn dense_top_danmaku_keeps_lane_when_earlier_item_expires() {
+        let _guard = UI_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        plugin::reset();
+        if !plugin::is_enabled(SourceId::Bilibili) {
+            plugin::toggle(SourceId::Bilibili);
+        }
+        assert!(plugin::set_active(SourceId::Bilibili));
+        film::install_source_library(SourceId::Bilibili, vec![bili_film()]);
+
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let assets = Assets::load(&ctx);
+        let mut state = PlaybackState::default();
+        let film_id = state.film().id.to_owned();
+        state.danmaku.begin(&film_id);
+        state.danmaku.finish(
+            &film_id,
+            vec![
+                DanmakuItem {
+                    time_ms: 0,
+                    mode: 5,
+                    size: 25,
+                    color: 0xFF_FF_FF,
+                    text: "顶部甲".to_owned(),
+                },
+                DanmakuItem {
+                    time_ms: 1000,
+                    mode: 5,
+                    size: 25,
+                    color: 0xFF_FF_FF,
+                    text: "顶部乙".to_owned(),
+                },
+            ],
+        );
+        state.position = 2.0;
+        state.playing = false;
+        let early = text_y(&ctx, &assets, &mut state, 2.0);
+        let y_early = early
+            .iter()
+            .find(|(text, _)| text == "顶部乙")
+            .map(|(_, y)| *y)
+            .expect("2.0s 时顶部乙应可见且位于第二轨");
+        assert!(
+            early.iter().any(|(text, _)| text == "顶部甲"),
+            "2.0s 时顶部甲仍应可见"
+        );
+
+        // 4.6s 时顶部甲已过期（>4.5s），顶部乙仍可见（3.6s）。稳定的轨道分配应让顶部乙
+        // 继续留在原来的第二轨，而不是因为顶部甲消失被重新挤回第一轨造成竖直跳动。
+        state.position = 4.6;
+        let late = text_y(&ctx, &assets, &mut state, 4.6);
+        let y_late = late
+            .iter()
+            .find(|(text, _)| text == "顶部乙")
+            .map(|(_, y)| *y)
+            .expect("4.6s 时顶部乙仍应可见");
+        assert!(!late.iter().any(|(text, _)| text == "顶部甲"));
+        assert!(
+            (y_early - y_late).abs() < 0.5,
+            "顶部乙轨道不应随旧弹幕过期跳动：2.0s y={y_early}, 4.6s y={y_late}"
+        );
 
         film::uninstall_source_library(SourceId::Bilibili);
         plugin::reset();
