@@ -587,6 +587,7 @@ impl ShutterApp {
             startup_douyin_cookie,
             startup_douyin_auto,
         };
+        app.sync_film_meta();
         if film::active_source() == SourceId::Smb && !app.smb_prefs.is_empty() {
             app.start_smb_scan(&cc.egui_ctx);
         }
@@ -1435,7 +1436,6 @@ impl ShutterApp {
                 rx,
             });
             self.begin_video_loading();
-            self.toast("正在解析 Bilibili 播放地址…", ctx);
             ctx.request_repaint();
         } else {
             self.state.playing = false;
@@ -1581,7 +1581,6 @@ impl ShutterApp {
                     let sources = resolved.play.stream_sources();
                     if let Some((primary, fallbacks)) = sources.split_first() {
                         self.start_bilibili_engine(primary.clone(), fallbacks.to_vec());
-                        self.toast("正在播放 Bilibili 视频", ctx);
                     } else {
                         self.state.playing = false;
                         self.state.video_loading = false;
@@ -2012,7 +2011,6 @@ impl ShutterApp {
                 rx,
             });
             self.begin_video_loading();
-            self.toast("正在解析抖音播放地址…", ctx);
             ctx.request_repaint();
         } else {
             self.state.playing = false;
@@ -2213,7 +2211,6 @@ impl ShutterApp {
                     let sources = resolved.play.stream_sources();
                     if let Some((primary, fallbacks)) = sources.split_first() {
                         self.start_douyin_engine(primary.clone(), fallbacks.to_vec());
-                        self.toast("正在播放抖音视频", ctx);
                     } else {
                         self.state.playing = false;
                         self.state.video_loading = false;

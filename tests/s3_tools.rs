@@ -4,8 +4,9 @@ use eframe::egui::epaint::Shape;
 use eframe::egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 
 use moban_player::assets::Assets;
+use moban_player::model::danmaku::DanmakuItem;
 use moban_player::model::playback::{
-    Notice, PlaybackAction, PlaybackState, Popover, SettingKey, TrackKind,
+    Notice, PlaybackAction, PlaybackState, Popover, SettingKey, TrackKind, VideoScaleMode,
 };
 use moban_player::{theme, ui};
 
@@ -22,6 +23,15 @@ fn settings_defaults_toggle_and_toast() {
     assert!(state.setting(SettingKey::AutoSubtitle));
     assert!(state.setting(SettingKey::ResumePosition));
     assert!(!state.setting(SettingKey::OriginalFrameRate));
+    assert_eq!(state.settings.video_scale, VideoScaleMode::FitWidth);
+
+    state.apply(PlaybackAction::SetVideoScale(VideoScaleMode::Fill), 0.5);
+    assert_eq!(state.settings.video_scale, VideoScaleMode::Fill);
+    assert_eq!(
+        state.active_toast(0.5).unwrap().message,
+        "画面缩放：铺满裁切"
+    );
+    state.toast = None;
 
     state.apply(
         PlaybackAction::ToggleSetting(SettingKey::HardwareDecode),
@@ -166,16 +176,18 @@ fn popover_and_immersive_transitions() {
 fn core_actions_feed_unified_toast() {
     let mut state = PlaybackState::default();
 
+    // 开始 / 暂停 / 继续播放保持安静：不弹 Toast。
     state.apply(PlaybackAction::TogglePlay, 1.0);
     assert!(state.playing);
-    assert_eq!(state.active_toast(1.0).unwrap().message, "正在播放");
+    assert!(state.active_toast(1.0).is_none());
     state.apply(PlaybackAction::TogglePlay, 1.1);
     assert!(!state.playing);
-    assert_eq!(state.active_toast(1.1).unwrap().message, "已暂停");
+    assert!(state.active_toast(1.1).is_none());
 
     state.apply(PlaybackAction::StepFilm(1), 2.0);
     assert_eq!(state.current, 1);
     assert_eq!(state.active_toast(2.0).unwrap().message, "已切换至《夜航》");
+    state.toast = None;
     state.apply(
         PlaybackAction::SelectFilm {
             index: 0,
@@ -183,7 +195,8 @@ fn core_actions_feed_unified_toast() {
         },
         2.1,
     );
-    assert_eq!(state.active_toast(2.1).unwrap().message, "正在播放《雾港》");
+    assert!(state.playing);
+    assert!(state.active_toast(2.1).is_none());
 
     state.apply(PlaybackAction::ToggleMute, 3.0);
     assert!(state.muted);
@@ -352,10 +365,11 @@ fn favorite_and_bookmark_buttons_work_from_header() {
     let texts = h.frame();
     assert!(has_text(&texts, "书签 · 1"), "按钮应显示书签数量");
 
-    // 点队列切到第二部：收藏为未收藏，书签回到默认文案
+    // 点队列切到第二部：收藏为未收藏，书签回到默认文案；开始播放不弹 Toast
+    h.state.toast = None;
     h.click(Pos2::new(1278.0, 111.0 + 64.0 + 31.0));
     assert_eq!(h.state.current, 1);
-    assert_eq!(h.toast(), Some("正在播放《夜航》"));
+    assert_eq!(h.toast(), None);
     let texts = h.frame();
     assert!(has_text(&texts, "添加书签"));
 }
@@ -441,9 +455,13 @@ fn settings_popover_toggles_switches_and_esc_closes() {
     assert!(has_text(&texts, "退出时保存进度"));
     assert!(has_text(&texts, "原帧率输出"));
     assert!(has_text(&texts, "23.976 fps 直通显示"));
+    assert!(has_text(&texts, "画面缩放"));
+    assert!(has_text(&texts, "自适应宽度"));
+    assert!(has_text(&texts, "适应窗口"));
+    assert!(has_text(&texts, "铺满裁切"));
 
-    // 第一行（硬件解码）中心约 (900, 664)
-    h.click(Pos2::new(900.0, 664.0));
+    // 第一行（硬件解码）中心约 (900, 602)
+    h.click(Pos2::new(900.0, 602.0));
     assert!(!h.state.settings.hardware_decode);
     assert_eq!(h.toast(), Some("硬件解码：已关闭"));
     assert_eq!(
@@ -452,10 +470,23 @@ fn settings_popover_toggles_switches_and_esc_closes() {
         "切开关不应关闭浮层"
     );
 
-    // 第四行（原帧率输出）中心约 (900, 790)
-    h.click(Pos2::new(900.0, 790.0));
+    // 第四行（原帧率输出）中心约 (900, 728)
+    h.click(Pos2::new(900.0, 728.0));
     assert!(h.state.settings.original_frame_rate);
     assert_eq!(h.toast(), Some("原帧率输出：已开启"));
+    assert_eq!(h.state.popover, Some(Popover::Settings));
+
+    // 画面缩放分段按钮：默认自适应宽度，点击「适应窗口」切换
+    assert_eq!(
+        h.state.settings.video_scale,
+        moban_player::model::playback::VideoScaleMode::FitWidth
+    );
+    h.click(Pos2::new(982.0, 790.0));
+    assert_eq!(
+        h.state.settings.video_scale,
+        moban_player::model::playback::VideoScaleMode::FitWindow
+    );
+    assert_eq!(h.toast(), Some("画面缩放：适应窗口"));
     assert_eq!(h.state.popover, Some(Popover::Settings));
 
     // 点外部（片名区）关闭并保留开关状态
@@ -546,9 +577,10 @@ fn keyboard_shortcuts_cover_volume_mute_subtitle_immersive() {
     assert!(!h.state.immersive);
     assert_eq!(h.toast(), Some("已退出全屏播放"));
 
+    h.state.toast = None;
     h.key(Key::Space);
     assert!(h.state.playing);
-    assert_eq!(h.toast(), Some("正在播放"));
+    assert_eq!(h.toast(), None, "继续播放不应弹 Toast");
 }
 
 #[test]
@@ -608,4 +640,64 @@ fn popovers_render_in_compact_and_narrow_layouts() {
     let texts = narrow.frame();
     assert!(has_text(&texts, "声音与字幕"));
     assert!(has_text(&texts, "关闭字幕"));
+}
+
+#[test]
+fn tools_hide_when_subtitle_danmaku_or_audio_unavailable() {
+    let mut h = Harness::new();
+    // 演示片库：有字幕、两条音轨、无弹幕 → 只显示字幕与音轨。
+    let texts = h.frame();
+    assert!(has_text(&texts, "字幕"));
+    assert!(has_text(&texts, "音轨"));
+    assert!(!has_text(&texts, "弹幕"));
+
+    // 单音轨 + 无字幕 + 无弹幕：三个按钮全部隐藏。
+    h.state.audio_labels = vec!["AAC 2.0".to_owned()];
+    h.state.subtitle_labels = vec!["关闭字幕".to_owned()];
+    let texts = h.frame();
+    assert!(!has_text(&texts, "字幕"), "没有字幕时应隐藏字幕按钮");
+    assert!(!has_text(&texts, "音轨"), "单音轨时应隐藏音轨按钮");
+    assert!(!has_text(&texts, "弹幕"), "没有弹幕时应隐藏弹幕按钮");
+
+    // 载入弹幕、恢复字幕和多音轨后按钮重新出现。
+    let film_id = h.state.film().id.to_owned();
+    h.state.danmaku.begin(&film_id);
+    h.state.danmaku.finish(
+        &film_id,
+        vec![DanmakuItem {
+            time_ms: 0,
+            mode: 1,
+            size: 25,
+            color: 0xFFFFFF,
+            text: "测试弹幕".to_owned(),
+        }],
+    );
+    h.state.audio_labels = vec!["AAC 2.0".to_owned(), "AAC 5.1".to_owned()];
+    h.state.subtitle_labels = vec!["外挂字幕 · 简体中文".to_owned(), "关闭字幕".to_owned()];
+    let texts = h.frame();
+    assert!(has_text(&texts, "弹幕"));
+    assert!(has_text(&texts, "字幕"));
+    assert!(has_text(&texts, "音轨"));
+}
+
+#[test]
+fn compact_controls_shift_to_avoid_overlap_when_all_tools_visible() {
+    let mut h = Harness::with_size(1440.0, 900.0);
+    let film_id = h.state.film().id.to_owned();
+    h.state.danmaku.begin(&film_id);
+    h.state.danmaku.finish(
+        &film_id,
+        vec![DanmakuItem {
+            time_ms: 0,
+            mode: 1,
+            size: 25,
+            color: 0xFFFFFF,
+            text: "测试弹幕".to_owned(),
+        }],
+    );
+    let texts = h.frame();
+    // 四个工具文字全部存在；播放控制会自动左移，避免「下一部」图标被弹幕按钮盖住。
+    for needle in ["弹幕", "字幕", "音轨", "1.0×"] {
+        assert!(has_text(&texts, needle), "工具按钮「{needle}」应可见");
+    }
 }

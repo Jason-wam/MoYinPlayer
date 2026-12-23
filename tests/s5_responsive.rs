@@ -462,9 +462,10 @@ fn narrow_single_column_hides_rail_and_file_meta_and_stacks_controls() {
         (0.0..640.0).contains(&play_pos.y),
         "滚动后播放按钮应在视口内: {play_pos:?}"
     );
+    h.state.toast = None;
     h.click(play_pos);
     assert!(h.state.playing, "单栏控制条的居中播放按钮应可点击");
-    assert_eq!(h.toast(), Some("正在播放"));
+    assert_eq!(h.toast(), None, "开始 / 继续播放不应弹 Toast");
 
     // 工具行（单列第三行）同样可用：点击字幕按钮切换字幕
     let rate_rect = h.find_text(|t| t == "1.0×").unwrap();

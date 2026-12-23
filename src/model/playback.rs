@@ -116,6 +116,36 @@ impl QueueFeed {
     }
 }
 
+/// 画面缩放方式；默认「自适应宽度」。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoScaleMode {
+    #[default]
+    FitWidth,
+    FitWindow,
+    Fill,
+}
+
+impl VideoScaleMode {
+    pub const ALL: [Self; 3] = [Self::FitWidth, Self::FitWindow, Self::Fill];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FitWidth => "自适应宽度",
+            Self::FitWindow => "适应窗口",
+            Self::Fill => "铺满裁切",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::FitWidth => "画面宽度铺满，保持比例",
+            Self::FitWindow => "完整显示画面，四周留黑边",
+            Self::Fill => "裁切铺满放映框",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -123,6 +153,7 @@ pub struct Settings {
     pub auto_subtitle: bool,
     pub resume_position: bool,
     pub original_frame_rate: bool,
+    pub video_scale: VideoScaleMode,
 }
 
 impl Default for Settings {
@@ -132,6 +163,7 @@ impl Default for Settings {
             auto_subtitle: true,
             resume_position: true,
             original_frame_rate: false,
+            video_scale: VideoScaleMode::FitWidth,
         }
     }
 }
@@ -708,6 +740,8 @@ pub enum PlaybackAction {
         index: usize,
     },
     ToggleSetting(SettingKey),
+    /// 切换画面缩放方式（自适应宽度 / 适应窗口 / 铺满裁切）。
+    SetVideoScale(VideoScaleMode),
     ToggleFavorite,
     AddBookmark,
     ToggleImmersive,
@@ -1542,28 +1576,23 @@ impl PlaybackState {
     pub fn apply(&mut self, action: PlaybackAction, now: f64) {
         match action {
             PlaybackAction::TogglePlay => {
+                // 开始 / 暂停 / 继续播放保持安静，不弹 Toast。
                 self.toggle_play();
-                let msg = if self.playing {
-                    "正在播放"
-                } else {
-                    "已暂停"
-                };
-                self.show_toast(msg, now);
             }
             PlaybackAction::SelectFilm { index, autoplay } => {
                 self.select_film(index, autoplay);
-                let cn = self.film().cn;
-                let msg = if autoplay {
-                    format!("正在播放《{cn}》")
-                } else {
-                    format!("已载入《{cn}》")
-                };
-                self.show_toast(msg, now);
+                if !autoplay {
+                    let cn = self.film().cn;
+                    self.show_toast(format!("已载入《{cn}》"), now);
+                }
             }
             PlaybackAction::StepFilm(dir) => {
+                let was_playing = self.playing;
                 self.step_film(dir);
-                let cn = self.film().cn;
-                self.show_toast(format!("已切换至《{cn}》"), now);
+                if !was_playing {
+                    let cn = self.film().cn;
+                    self.show_toast(format!("已切换至《{cn}》"), now);
+                }
             }
             PlaybackAction::SeekTo(secs) => self.seek_to(secs),
             PlaybackAction::SeekBy(delta) => {
@@ -1673,6 +1702,10 @@ impl PlaybackState {
                     "已关闭"
                 };
                 self.show_toast(format!("{}：{state}", key.label()), now);
+            }
+            PlaybackAction::SetVideoScale(mode) => {
+                self.settings.video_scale = mode;
+                self.show_toast(format!("画面缩放：{}", mode.label()), now);
             }
             PlaybackAction::ToggleFavorite => {
                 if let Some(slot) = self.favorites.get_mut(self.current) {
@@ -1871,8 +1904,6 @@ impl PlaybackState {
                     {
                         if index != self.current {
                             self.select_film(index, true);
-                            let cn = self.film().cn;
-                            self.show_toast(format!("正在播放《{cn}》"), now);
                         } else {
                             self.playing = true;
                         }

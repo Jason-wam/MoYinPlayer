@@ -8,7 +8,9 @@ use std::sync::Mutex;
 
 use moban_player::model::config::{self, AppConfig, CONFIG_VERSION};
 use moban_player::model::film;
-use moban_player::model::playback::{PlaybackAction, PlaybackState, Settings, SideTab};
+use moban_player::model::playback::{
+    PlaybackAction, PlaybackState, Settings, SideTab, VideoScaleMode,
+};
 use moban_player::model::plugin::{self, SourceId};
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -64,6 +66,7 @@ fn rich_config() -> AppConfig {
         auto_subtitle: false,
         resume_position: false,
         original_frame_rate: true,
+        video_scale: VideoScaleMode::Fill,
     };
     cfg.volume = 33;
     cfg.muted = true;
@@ -234,6 +237,7 @@ fn playback_state_captures_and_restores_preferences_progress_and_source() {
         auto_subtitle: false,
         resume_position: false,
         original_frame_rate: true,
+        video_scale: VideoScaleMode::Fill,
     };
     state.volume = 27;
     state.muted = true;

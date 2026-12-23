@@ -519,6 +519,31 @@ pub fn image_cover(ui: &mut Ui, texture: TextureId, texture_size: Vec2, rect: Re
     ui.put(rect, widget);
 }
 
+/// 以自适应宽度方式把图片铺满容器宽度并居中（保持源宽高比）；若高度超出容器则改为按高度约束，避免裁切溢出。
+pub fn image_fit_width(
+    ui: &mut Ui,
+    texture: TextureId,
+    texture_size: Vec2,
+    container: Rect,
+    radius: u8,
+) -> Rect {
+    if container.width() <= 0.0
+        || container.height() <= 0.0
+        || texture_size.x <= 0.0
+        || texture_size.y <= 0.0
+    {
+        return container;
+    }
+    let mut scale = container.width() / texture_size.x;
+    if texture_size.y * scale > container.height() {
+        scale = container.height() / texture_size.y;
+    }
+    let size = texture_size * scale;
+    let target = Rect::from_center_size(container.center(), size);
+    image(ui, texture, target, radius);
+    target
+}
+
 /// 以 contain 方式把图片完整放进容器并居中（保持源宽高比，不裁切内容），返回实际画面矩形。
 pub fn image_contain(
     ui: &mut Ui,

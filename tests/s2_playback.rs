@@ -339,7 +339,11 @@ fn space_toggles_playback_and_clock_runs() {
     h.key(Key::Space);
     assert!(h.state.playing);
     let texts = h.frame();
-    assert!(has_text(&texts, "正在播放"), "播放态徽章应切换为正在播放");
+    assert!(!has_text(&texts, "已暂停"), "播放中不应显示暂停徽章");
+    assert!(
+        !has_text(&texts, "正在播放"),
+        "开始播放不应弹出 Toast 或显示播放中徽章"
+    );
 
     let before = h.state.position;
     for _ in 0..4 {

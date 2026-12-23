@@ -153,6 +153,7 @@ fn play_library_film_loads_paused_and_current_film_keeps_state() {
     assert_eq!(state.active_toast(1.2).unwrap().message, "已载入《盐湖》");
 
     // 已在放映的影片：不重载、保留播放状态，不产生新 Toast
+    state.toast = None;
     state.apply(PlaybackAction::TogglePlay, 2.0);
     assert!(state.playing);
     state.apply(
@@ -166,8 +167,10 @@ fn play_library_film_loads_paused_and_current_film_keeps_state() {
     assert_eq!(state.current, 2);
     assert!(state.playing, "选中当前影片不应暂停");
     assert!(!state.library.open);
-    assert_eq!(state.active_toast(2.2).unwrap().message, "正在播放");
-    assert_eq!(state.active_toast(2.2).unwrap().shown_at, 2.0);
+    assert!(
+        state.active_toast(2.2).is_none(),
+        "开始播放与选中当前影片都不应弹 Toast"
+    );
 
     // 结束位置在片尾的影片：载入（暂停）保持片尾，不自动归零
     state.positions[3] = 3510.0;
@@ -651,10 +654,11 @@ fn wide_keyboard_grid_navigation_enter_and_shortcut_suppression() {
     assert!(!h.state.library.open);
     assert_eq!(h.toast(), Some("已载入《末场电影》"));
 
-    // 关闭后全局快捷键恢复
+    // 关闭后全局快捷键恢复；开始播放不弹 Toast
+    h.state.toast = None;
     h.key(Key::Space);
     assert!(h.state.playing);
-    assert_eq!(h.toast(), Some("正在播放"));
+    assert_eq!(h.toast(), None);
     h.key(Key::ArrowUp);
     assert_eq!(h.state.volume, 73);
 }
@@ -688,16 +692,17 @@ fn wide_browser_single_click_selects_and_double_click_or_play_button_plays() {
     assert!(!has_text(&texts, "8 / 24 · 本机片库"), "Overlay 已关闭");
 
     // 开始播放后双击当前影片卡片：保留播放状态、不重载、不弹新 Toast
+    h.state.toast = None;
     h.key(Key::Space);
     assert!(h.state.playing);
-    assert_eq!(h.toast(), Some("正在播放"));
+    assert_eq!(h.toast(), None, "继续播放不应弹 Toast");
     h.open_library_all_from_nav();
     let pos = h.overlay_text_center(|t| t == "夜航");
     h.double_click(pos);
     assert_eq!(h.state.current, 1);
     assert!(h.state.playing);
     assert!(!h.state.library.open);
-    assert_eq!(h.toast(), Some("正在播放"));
+    assert_eq!(h.toast(), None);
 }
 
 #[test]
