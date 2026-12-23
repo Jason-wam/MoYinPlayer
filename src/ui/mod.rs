@@ -200,7 +200,7 @@ where
                 actions.push(PlaybackAction::SetQueueScroll(max_scroll));
             }
             let wheel = ui.input(|input| input.smooth_scroll_delta.y);
-            if wheel.abs() > 0.01 {
+            if wheel.abs() > 0.01 && !state.queue_reveal {
                 let pointer = ui.input(|input| input.pointer.hover_pos());
                 if pointer.is_some_and(|pos| viewport.contains(pos)) {
                     let target = (state.queue_scroll - wheel).clamp(0.0, max_scroll);
@@ -329,7 +329,7 @@ fn draw_narrow(
             actions.push(PlaybackAction::SetQueueScroll(queue_max));
         }
         let wheel = ui.input(|input| input.smooth_scroll_delta.y);
-        if wheel.abs() > 0.01 {
+        if wheel.abs() > 0.01 && !state.queue_reveal {
             let pointer = ui.input(|input| input.pointer.hover_pos());
             let over_queue = state.side_tab == SideTab::Queue
                 && pointer.is_some_and(|pos| queue_view.contains(pos));

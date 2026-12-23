@@ -221,7 +221,28 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
     let viewport = queue_viewport(rect, flow, queue_count);
     let rows_h = queue_rows_height(queue_count);
     let max_scroll = (rows_h - viewport.height()).max(0.0);
-    let scroll = v.state.queue_scroll.clamp(0.0, max_scroll);
+    let mut scroll = v.state.queue_scroll.clamp(0.0, max_scroll);
+    if v.state.queue_reveal {
+        // 当前播放条目滚出可视区时，自动调整队列滚动位置把它带回来。
+        let target = queue
+            .iter()
+            .position(|&index| index == v.state.current)
+            .map(|pos| {
+                let row_top = pos as f32 * (QUEUE_ROW_H + QUEUE_ROW_GAP);
+                let row_bottom = row_top + QUEUE_ROW_H;
+                let mut next = scroll;
+                if row_top < next {
+                    next = row_top;
+                } else if row_bottom > next + viewport.height() {
+                    next = row_bottom - viewport.height();
+                }
+                next.clamp(0.0, max_scroll)
+            })
+            .unwrap_or(scroll);
+        scroll = target;
+        // 通过 SetQueueScroll 写回：立即生效并清除 reveal 请求。
+        v.push(PlaybackAction::SetQueueScroll(target));
+    }
     let pointer = v.ui.input(|input| input.pointer.interact_pos());
 
     // 队列列表：限制在可视区域内裁切绘制

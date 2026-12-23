@@ -888,6 +888,8 @@ pub struct PlaybackState {
     pub page_scroll: f32,
     /// 窄屏队列列表（限高 420）的滚动偏移。
     pub queue_scroll: f32,
+    /// 请求下一次绘制时将放映队列滚动到当前播放条目（切换/开始播放时置位）。
+    pub queue_reveal: bool,
     /// 显式放映队列（按影片 id 顺序；用于 Bilibili / 抖音分类、搜索、合集等无目录来源）。
     pub queue_ids: Option<Vec<String>>,
     /// 显式队列对应的分页浏览上下文；播到末尾时据此自动加载下一页。
@@ -947,6 +949,7 @@ impl Default for PlaybackState {
             library: LibraryOverlay::default(),
             page_scroll: 0.0,
             queue_scroll: 0.0,
+            queue_reveal: false,
             queue_ids: None,
             queue_feed: None,
             collection_scroll: 0.0,
@@ -1107,6 +1110,7 @@ impl PlaybackState {
         self.library.close();
         self.page_scroll = 0.0;
         self.queue_scroll = 0.0;
+        self.queue_reveal = false;
         self.queue_ids = None;
         self.queue_feed = None;
         self.collection_scroll = 0.0;
@@ -1255,11 +1259,15 @@ impl PlaybackState {
     }
 
     pub fn toggle_play(&mut self) {
+        let was_playing = self.playing;
         // 已播到结尾时再按播放，从头开始。
         if !self.playing && self.position >= self.duration() - 0.5 {
             self.position = 0.0;
         }
         self.playing = !self.playing;
+        if self.playing && !was_playing {
+            self.queue_reveal = true;
+        }
         self.sync_position();
     }
 
@@ -1268,6 +1276,7 @@ impl PlaybackState {
         if index >= film::library().len() {
             return;
         }
+        self.queue_reveal = true;
         self.sync_position();
         if index != self.current {
             self.current = index;
@@ -1858,6 +1867,7 @@ impl PlaybackState {
             }
             PlaybackAction::PlayLibraryFilm(index) => {
                 if index < film::library().len() {
+                    self.queue_reveal = true;
                     // 与参考稿 selectFilm 一致：选中当前正在放映的影片不重载、保留播放状态；
                     // 换成其他影片则载入为暂停态并提示「已载入《X》」。
                     if index != self.current {
@@ -1883,6 +1893,7 @@ impl PlaybackState {
             }
             PlaybackAction::SetQueueScroll(offset) => {
                 self.queue_scroll = offset.max(0.0);
+                self.queue_reveal = false;
             }
             PlaybackAction::SetCollectionScroll(offset) => {
                 self.collection_scroll = offset.max(0.0);
@@ -1906,6 +1917,7 @@ impl PlaybackState {
                             self.select_film(index, true);
                         } else {
                             self.playing = true;
+                            self.queue_reveal = true;
                         }
                     }
                 }

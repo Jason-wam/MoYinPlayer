@@ -23,6 +23,7 @@ fn side_tab_and_scroll_actions_in_model() {
     assert_eq!(state.side_tab, SideTab::Queue);
     assert_eq!(state.page_scroll, 0.0);
     assert_eq!(state.queue_scroll, 0.0);
+    assert!(!state.queue_reveal);
 
     state.apply(PlaybackAction::SetSideTab(SideTab::Info), 1.0);
     assert_eq!(state.side_tab, SideTab::Info);
@@ -40,15 +41,26 @@ fn side_tab_and_scroll_actions_in_model() {
     );
     assert_eq!(state.side_tab, SideTab::Info);
     assert_eq!(state.current, 3);
+    assert!(state.queue_reveal, "切换影片应请求队列滚动到当前条目");
 
     state.apply(PlaybackAction::SetPageScroll(320.0), 1.3);
     state.apply(PlaybackAction::SetQueueScroll(64.0), 1.4);
     assert_eq!(state.page_scroll, 320.0);
     assert_eq!(state.queue_scroll, 64.0);
+    assert!(!state.queue_reveal, "手动写入滚动位置后应清除 reveal");
     state.apply(PlaybackAction::SetPageScroll(-50.0), 1.5);
     state.apply(PlaybackAction::SetQueueScroll(-8.0), 1.6);
     assert_eq!(state.page_scroll, 0.0);
     assert_eq!(state.queue_scroll, 0.0);
+
+    // 从暂停恢复播放：请求把放映队列滚回当前播放条目；暂停本身不触发。
+    state.apply(PlaybackAction::TogglePlay, 1.65);
+    assert!(state.playing);
+    assert!(state.queue_reveal);
+    state.apply(PlaybackAction::SetQueueScroll(0.0), 1.66);
+    state.apply(PlaybackAction::TogglePlay, 1.67);
+    assert!(!state.playing);
+    assert!(!state.queue_reveal);
 
     state.apply(PlaybackAction::SetSideTab(SideTab::Queue), 1.7);
     assert_eq!(state.side_tab, SideTab::Queue);
@@ -676,6 +688,60 @@ fn narrow_1024_window_keeps_main_controls_reachable() {
         h.click(tab);
         assert_eq!(h.state.side_tab, SideTab::Info);
     }
+}
+
+#[test]
+fn queue_auto_scrolls_to_current_after_select_and_play() {
+    let mut h = Harness::new(1440.0, 520.0);
+    let geo = ui::shell_geometry(h.size());
+    let queue = h.state.queue_indices();
+    let target_pos = queue.len() - 1;
+    let target_film = queue[target_pos];
+    let viewport = ui::side::queue_viewport(geo.side, false, queue.len());
+    let max_scroll = ui::side::queue_max_scroll(geo.side, false, queue.len());
+    assert!(max_scroll > 100.0);
+
+    // 点击片库/并开始播放最后一条：队列应自动滚动到该条目可见。
+    h.state.apply(
+        PlaybackAction::SelectFilm {
+            index: target_film,
+            autoplay: true,
+        },
+        h.time,
+    );
+    h.frame();
+    h.frame();
+    let row_h = ui::side::QUEUE_ROW_H;
+    let row_gap = ui::side::QUEUE_ROW_GAP;
+    let row_top = target_pos as f32 * (row_h + row_gap);
+    let row_bottom = row_top + row_h;
+    assert!(!h.state.queue_reveal, "自动滚动后应清除 reveal 标记");
+    assert!(h.state.queue_scroll > 0.0, "当前条目在视口外时应自动滚动");
+    assert!(h.state.queue_scroll <= max_scroll + 0.01);
+    assert!(
+        h.state.queue_scroll + viewport.height() >= row_bottom - 0.5,
+        "当前条目底部应滚入队列视口: scroll={} viewport={} bottom={row_bottom}",
+        h.state.queue_scroll,
+        viewport.height()
+    );
+
+    // 用户手动滚到顶部后，从暂停恢复播放会再次把当前条目滚回来。
+    h.state.apply(PlaybackAction::SetQueueScroll(0.0), h.time);
+    h.frame();
+    assert_eq!(h.state.queue_scroll, 0.0);
+    h.state.apply(PlaybackAction::TogglePlay, h.time);
+    assert!(!h.state.playing);
+    h.frame();
+    assert_eq!(h.state.queue_scroll, 0.0);
+    h.state.apply(PlaybackAction::TogglePlay, h.time);
+    assert!(h.state.playing);
+    h.frame();
+    h.frame();
+    assert!(
+        h.state.queue_scroll + viewport.height() >= row_bottom - 0.5,
+        "继续播放后应自动滚回当前条目"
+    );
+    assert!(!h.state.queue_reveal);
 }
 
 #[test]
