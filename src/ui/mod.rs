@@ -22,6 +22,15 @@ use crate::model::playback::{PlaybackAction, PlaybackState, SideTab, Toast, TOAS
 use crate::theme;
 use draw::View;
 
+/// 合集列表与放映队列共用的媒体条目尺寸，保证两处 item 视觉规格一致。
+pub(crate) const MEDIA_ITEM_W: f32 = 266.0;
+pub(crate) const MEDIA_ITEM_H: f32 = 66.0;
+pub(crate) const MEDIA_ITEM_GAP: f32 = 10.0;
+pub(crate) const MEDIA_ITEM_COVER_W: f32 = 112.0;
+pub(crate) const MEDIA_ITEM_COVER_H: f32 = 64.0;
+pub(crate) const MEDIA_ITEM_RADIUS: u8 = 8;
+pub(crate) const MEDIA_ITEM_COVER_RADIUS: u8 = 6;
+
 /// 主入口：在 ui 的整个区域内绘制首屏，应用本帧用户动作并绘制 Toast。
 pub fn show(ui: &mut Ui, assets: &Assets, state: &mut PlaybackState) {
     show_with_hook(ui, assets, state, |_, _| {});

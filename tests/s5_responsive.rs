@@ -366,8 +366,8 @@ fn compact_side_tabs_switch_and_queue_fits_window() {
     let texts = h.frame();
     assert!(has_text(&texts, "接下来播放"));
     assert!(
-        has_text(&texts, "末场电影"),
-        "1440/1180 高度下队列 8 行应完整可见"
+        has_text(&texts, "雾港") && has_text(&texts, "接下来播放"),
+        "紧凑三栏下放映队列应正常渲染（条目放大后可在面板内滚动）"
     );
     assert!(!has_text(&texts, "LOCAL FILE"));
 
@@ -520,10 +520,12 @@ fn narrow_wheel_scrolls_page_then_queue_scrolls_inside_420_viewport() {
     for _ in 0..2 {
         h.frame();
     }
+    let rows_8 = ui::side::queue_rows_height(8);
+    let queue_max_scroll = rows_8 - ui::side::QUEUE_MAX_H;
     assert!(h.state.queue_scroll > 0.0, "队列应在 420 高度内滚动");
     assert!(
-        h.state.queue_scroll <= 90.0 + 0.01,
-        "队列最大滚动量 = 510 - 420 = 90: {}",
+        h.state.queue_scroll <= queue_max_scroll + 0.01,
+        "队列最大滚动量 = {rows_8} - 420 = {queue_max_scroll}: {}",
         h.state.queue_scroll
     );
     assert_eq!(h.state.page_scroll, page_before, "滚队列不应带动整页");
@@ -678,7 +680,7 @@ fn narrow_1024_window_keeps_main_controls_reachable() {
 
 #[test]
 fn wide_queue_wheel_scrolls_within_side_viewport() {
-    // 1440 宽为三栏布局；高度压到 520 使队列超出可视区（演示片库 8 行共 510 高）。
+    // 1440 宽为三栏布局；高度压到 520 使队列超出可视区（演示片库 8 行总高超过可视区）。
     let mut h = Harness::new(1440.0, 520.0);
     let geo = ui::shell_geometry(h.size());
     let queue_count = h.state.queue_count();

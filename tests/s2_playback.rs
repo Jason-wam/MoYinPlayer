@@ -444,8 +444,8 @@ fn transport_step_buttons_switch_films_and_update_all_texts() {
 #[test]
 fn queue_row_click_autoplays_and_replaces_environs() {
     let mut h = Harness::new();
-    // 第 3 行（盐湖）中心：side x 1145..1411，行高 62 gap 2，队列起点 y=111
-    h.click(Pos2::new(1278.0, 111.0 + 2.0 * 64.0 + 31.0));
+    // 第 3 行（盐湖）中心：side x 1145..1411，行高 66 gap 10，队列起点 y=111
+    h.click(Pos2::new(1278.0, 111.0 + 2.0 * 76.0 + 33.0));
     assert_eq!(h.state.current, 2);
     assert!(h.state.playing, "点击队列应自动播放");
     // 点击后已进入播放态，额外重绘帧会让 mock 时钟前进约 1–2 帧

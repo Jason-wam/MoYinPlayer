@@ -12,9 +12,9 @@ use crate::model::smb;
 use crate::theme;
 use crate::ui::draw::{self, HAlign, View};
 
-/// 队列单行高度与行距（与参考稿 `.queue-item` 一致）。
-pub const QUEUE_ROW_H: f32 = 62.0;
-pub const QUEUE_ROW_GAP: f32 = 2.0;
+/// 队列单行高度与行距，与合集列表共用同一套媒体条目尺寸。
+pub const QUEUE_ROW_H: f32 = crate::ui::MEDIA_ITEM_H;
+pub const QUEUE_ROW_GAP: f32 = crate::ui::MEDIA_ITEM_GAP;
 /// 单栏折叠布局下队列列表的最大高度（参考稿 `@media(max-width:1080px) .side .queue{max-height:420px}`）。
 pub const QUEUE_MAX_H: f32 = 420.0;
 /// 当前目录队列的总高度（只按当前影片所在目录 / Jellyfin 文件夹的影片数计算）。
@@ -222,7 +222,6 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
     let rows_h = queue_rows_height(queue_count);
     let max_scroll = (rows_h - viewport.height()).max(0.0);
     let scroll = v.state.queue_scroll.clamp(0.0, max_scroll);
-    let compact = v.compact || flow;
     let pointer = v.ui.input(|input| input.pointer.interact_pos());
 
     // 队列列表：限制在可视区域内裁切绘制
@@ -230,12 +229,14 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
     v.ui.set_clip_rect(viewport.intersect(old_clip));
     for (i, film_index) in queue.iter().copied().enumerate() {
         let film = &film::library()[film_index];
+        let row_w = crate::ui::MEDIA_ITEM_W.min(inner_w(rect));
+        let row_x = inner_x(rect) + (inner_w(rect) - row_w).max(0.0) * 0.5;
         let row = Rect::from_min_size(
             Pos2::new(
-                inner_x(rect),
+                row_x,
                 viewport.top() + i as f32 * (QUEUE_ROW_H + QUEUE_ROW_GAP) - scroll,
             ),
-            Vec2::new(inner_w(rect), QUEUE_ROW_H),
+            Vec2::new(row_w, QUEUE_ROW_H),
         );
         if row.bottom() < viewport.top() - 1.0 || row.top() > viewport.bottom() + 1.0 {
             continue;
@@ -250,30 +251,30 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
             });
         }
         let p = v.painter();
+        let item_radius = crate::ui::MEDIA_ITEM_RADIUS;
         if active {
             draw::pill_bg(
                 &p,
                 row,
-                9,
+                item_radius,
                 theme::rgba(0xF2, 0xA1, 0x3D, 19),
                 theme::rgba(0xF2, 0xA1, 0x3D, 43),
             );
         } else if hover > 0.0 {
             p.rect_filled(
                 row,
-                CornerRadius::same(9),
+                CornerRadius::same(item_radius),
                 theme::ink_alpha((11.5 * hover) as u8),
             );
         }
 
-        let thumb_w = if compact { 62.0 } else { 82.0 };
-        let thumb_h = if compact { 36.0 } else { 46.0 };
-        let thumb_x = row.left() + 7.0;
+        let thumb_w = crate::ui::MEDIA_ITEM_COVER_W;
+        let thumb_h = crate::ui::MEDIA_ITEM_COVER_H;
+        let thumb_x = row.left() + 1.0;
         let thumb_y = row.center().y - thumb_h * 0.5;
         let thumb_rect =
             Rect::from_min_size(Pos2::new(thumb_x, thumb_y), Vec2::new(thumb_w, thumb_h));
-        // 圆角随封面尺寸缩放：常规 82×46 → 8，紧凑 62×36 → 6。
-        let thumb_radius = cover_radius(thumb_w, thumb_h);
+        let thumb_radius = crate::ui::MEDIA_ITEM_COVER_RADIUS;
         let p = v.painter();
         p.rect_filled(
             thumb_rect,
@@ -291,23 +292,23 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
         );
 
         // 标题 + 单行元信息标签（年份 / 类型 / 时长合并为同一个 galley，基线自然对齐）
-        let info_left = thumb_rect.right() + 9.0;
-        let info_right = row.right() - 7.0;
+        let info_left = thumb_rect.right() + 10.0;
+        let info_right = row.right() - 10.0;
         let info_w = (info_right - info_left).max(10.0);
         let title_color = if active { theme::INK } else { theme::INK_2 };
         let title_g =
-            draw::layout_elided(&p, film.cn, theme::medium(13.0), title_color, 0.0, info_w);
-        let block_top = row.center().y - 20.0;
+            draw::layout_elided(&p, film.cn, theme::medium(13.5), title_color, 0.0, info_w);
+        let block_top = row.top() + 12.0;
         draw::galley_in(
             &p,
-            Rect::from_min_size(Pos2::new(info_left, block_top), Vec2::new(info_w, 19.5)),
+            Rect::from_min_size(Pos2::new(info_left, block_top), Vec2::new(info_w, 20.0)),
             title_g,
             title_color,
             HAlign::Left,
         );
 
-        let meta_y = block_top + 19.5 + 4.0;
-        let meta_h = 16.5;
+        let meta_y = block_top + 25.0;
+        let meta_h = 18.0;
         let dur_text = format_duration(film.duration);
         let short_genre = film.genre.split(" / ").next().unwrap_or(film.genre);
         let meta_text = if active {
@@ -710,22 +711,4 @@ fn draw_info(v: &mut View, rect: Rect) {
     let note_pos = Pos2::new(x, y);
     let note_galley: Arc<Galley> = note;
     p.galley(note_pos, note_galley, theme::INK_3);
-}
-
-/// 接下来播放封面圆角：按缩略图短边比例计算，并限制在 4–12px。
-fn cover_radius(w: f32, h: f32) -> u8 {
-    (w.min(h) * 0.174).round().clamp(4.0, 12.0) as u8
-}
-
-#[cfg(test)]
-mod tests {
-    use super::cover_radius;
-
-    #[test]
-    fn queue_cover_radius_scales_with_size() {
-        assert_eq!(cover_radius(82.0, 46.0), 8);
-        assert_eq!(cover_radius(62.0, 36.0), 6);
-        assert_eq!(cover_radius(14.0, 8.0), 4);
-        assert_eq!(cover_radius(160.0, 120.0), 12);
-    }
 }

@@ -27,10 +27,10 @@ fn title_metrics(narrow: bool, compact: bool) -> (f32, f32, f32) {
 }
 
 const COLLECTION_BAR_TOTAL: f32 = 118.0;
-const COLLECTION_CARD_W: f32 = 244.0;
-const COLLECTION_CARD_H: f32 = 66.0;
-const COLLECTION_CARD_GAP: f32 = 10.0;
-const COLLECTION_COVER_W: f32 = 112.0;
+const COLLECTION_CARD_W: f32 = super::MEDIA_ITEM_W;
+const COLLECTION_CARD_H: f32 = super::MEDIA_ITEM_H;
+const COLLECTION_CARD_GAP: f32 = super::MEDIA_ITEM_GAP;
+const COLLECTION_COVER_W: f32 = super::MEDIA_ITEM_COVER_W;
 
 /// 全屏播放底部控制层：时间轴与控制条叠在画面上，字幕和弹幕避开这块区域。
 const FULLSCREEN_CHROME_SIDE: f32 = 26.0;
@@ -533,15 +533,15 @@ fn draw_frame(v: &mut View, rect: Rect, fill_height: bool, has_collection: bool)
     match scale_mode {
         // 自适应宽度：默认让画面铺满放映框宽度并保持比例，余量以黑边补齐。
         VideoScaleMode::FitWidth => {
-            draw::image_fit_width(v.ui, tex, tex_size, frame_rect, frame_radius);
+            draw::image_fit_width(v.ui, tex, tex_size, frame_rect, 0);
         }
         // 适应窗口：完整显示画面，不裁切内容。
         VideoScaleMode::FitWindow => {
-            draw::image_contain(v.ui, tex, tex_size, frame_rect, frame_radius);
+            draw::image_contain(v.ui, tex, tex_size, frame_rect, 0);
         }
         // 铺满裁切：按 cover 裁切填满放映框。
         VideoScaleMode::Fill => {
-            draw::image_cover(v.ui, tex, tex_size, frame_rect, frame_radius);
+            draw::image_cover(v.ui, tex, tex_size, frame_rect, 0);
         }
     }
 
@@ -851,10 +851,11 @@ fn draw_collection_bar(v: &mut View, rect: Rect, frame_rect: Rect) -> f32 {
             } else {
                 theme::PANEL_2
             };
-            p.rect_filled(card, CornerRadius::same(7), bg);
+            let card_radius = super::MEDIA_ITEM_RADIUS;
+            p.rect_filled(card, CornerRadius::same(card_radius), bg);
             p.rect_stroke(
                 card,
-                CornerRadius::same(7),
+                CornerRadius::same(card_radius),
                 Stroke::new(
                     1.0,
                     if active {
@@ -870,7 +871,12 @@ fn draw_collection_bar(v: &mut View, rect: Rect, frame_rect: Rect) -> f32 {
             Pos2::new(card.left() + 1.0, card.top() + 1.0),
             Vec2::new(COLLECTION_COVER_W, COLLECTION_CARD_H - 2.0),
         );
-        draw::image(v.ui, v.assets.film_for(film), cover_rect, 6);
+        draw::image(
+            v.ui,
+            v.assets.film_for(film),
+            cover_rect,
+            super::MEDIA_ITEM_COVER_RADIUS,
+        );
         {
             let p = v.painter();
             let text_x = cover_rect.right() + 10.0;
