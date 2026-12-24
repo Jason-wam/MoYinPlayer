@@ -498,6 +498,8 @@ static DOUYIN_JINGXUAN_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(No
 static HONGGUO_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 /// SMB 局域网共享聚合片库：多个共享扫描合并后安装，未扫描时回退演示条目。
 static SMB_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
+/// 苹果 CMS 浏览/播放过的影片：按需追加。
+static MACCMS_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 
 /// 在线来源对应的真实片库槽位（本地来源返回 None）。
 fn server_runtime(source: SourceId) -> Option<&'static RwLock<Option<&'static [Film]>>> {
@@ -509,6 +511,7 @@ fn server_runtime(source: SourceId) -> Option<&'static RwLock<Option<&'static [F
         SourceId::Smb => Some(&SMB_RUNTIME),
         SourceId::DouyinJingxuan => Some(&DOUYIN_JINGXUAN_RUNTIME),
         SourceId::Hongguo => Some(&HONGGUO_RUNTIME),
+        SourceId::AppleCms => Some(&MACCMS_RUNTIME),
         SourceId::Local => None,
     }
 }
@@ -646,6 +649,9 @@ pub fn restore_demo_library() {
         *guard = None;
     }
     if let Ok(mut guard) = HONGGUO_RUNTIME.write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = MACCMS_RUNTIME.write() {
         *guard = None;
     }
     REMOTE_RUNTIME.store(false, Ordering::Relaxed);

@@ -49,6 +49,7 @@ const SEARCH_PLACEHOLDER_DOUYIN: &str = "搜索抖音视频、作者…";
 const SEARCH_PLACEHOLDER_HONGGUO: &str = "搜索红果短剧名称，按 Enter 搜索…";
 const EMPTY_TEXT: &str = "没有找到匹配的本地影片。";
 const FOOT_KEYS: &str = "↑ ↓ 选择 · Enter / 双击 播放 · Esc 关闭";
+const SEARCH_PLACEHOLDER_MACCMS: &str = "搜索苹果 CMS 影片（按 Enter）";
 const FOOT_LOCAL: &str = "仅搜索本机文件";
 const FOOT_KEYS_WIDE: &str = "↑ ↓ ← → 选择 · Enter / 双击 打开 · Backspace 返回 · Esc 关闭";
 
@@ -407,6 +408,8 @@ fn draw_compact(v: &mut View, screen: Rect) {
         draw_douyin_header(v, title_area, entries.len());
     } else if v.state.library.hongguo_mode() {
         draw_hongguo_header(v, title_area, entries.len());
+    } else if v.state.library.maccms_mode() {
+        draw_maccms_header(v, title_area, entries.len());
     } else if browsing {
         let crumbs = v.state.library.breadcrumb();
         let count_text = v
@@ -521,6 +524,15 @@ fn draw_compact(v: &mut View, screen: Rect) {
         && target_scroll >= max_scroll - 96.0
         && !v.state.library.douyin.load_more_requested
         && !v.state.library.douyin.is_loading(&v.state.library.query)
+        && matches!(entries.last(), Some(LibraryEntry::BiliMore))
+    {
+        v.push(PlaybackAction::ActivateLibraryEntry(entries.len() - 1));
+    }
+    if v.state.library.maccms_mode()
+        && max_scroll > 40.0
+        && target_scroll >= max_scroll - 96.0
+        && !v.state.library.maccms.load_more_requested
+        && !v.state.library.maccms.is_loading(&v.state.library.query)
         && matches!(entries.last(), Some(LibraryEntry::BiliMore))
     {
         v.push(PlaybackAction::ActivateLibraryEntry(entries.len() - 1));
@@ -1009,7 +1021,10 @@ fn draw_compact(v: &mut View, screen: Rect) {
     );
     let foot_keys = if browsing {
         "↑ ↓ 选择 · Enter 打开 · Esc 关闭"
-    } else if v.state.library.bili_mode() || v.state.library.douyin_mode() {
+    } else if v.state.library.bili_mode()
+        || v.state.library.douyin_mode()
+        || v.state.library.maccms_mode()
+    {
         "↑ ↓ 选择 · Enter 播放 · 滚动到底加载更多 · Esc 关闭"
     } else {
         FOOT_KEYS
@@ -1652,6 +1667,11 @@ fn draw_wide_header(v: &mut View, m: &WideMetrics, shown: usize, browsing: bool)
             .library
             .hongguo_summary()
             .unwrap_or_else(|| format!("{shown} 部"))
+    } else if v.state.library.maccms_mode() {
+        v.state
+            .library
+            .maccms_summary()
+            .unwrap_or_else(|| format!("{shown} 部"))
     } else if browsing {
         v.state
             .library
@@ -1698,6 +1718,11 @@ fn draw_wide_header(v: &mut View, m: &WideMetrics, shown: usize, browsing: bool)
             Rect::from_min_max(Pos2::new(left, row.top()), Pos2::new(right, row.bottom())),
             &crumbs,
         );
+        return;
+    }
+
+    if v.state.library.maccms_mode() {
+        draw_maccms_header(v, row, shown);
         return;
     }
 
@@ -1876,10 +1901,13 @@ fn draw_wide_grid(v: &mut View, m: &WideMetrics, entries: &[LibraryEntry], brows
 
     let bili_mode = v.state.library.bili_mode();
     let douyin_mode = v.state.library.douyin_mode();
+    let maccms_mode = v.state.library.maccms_mode();
     let load_more_requested = if bili_mode {
         v.state.library.bili.load_more_requested
     } else if douyin_mode {
         v.state.library.douyin.load_more_requested
+    } else if maccms_mode {
+        v.state.library.maccms.load_more_requested
     } else {
         false
     };
@@ -1887,10 +1915,12 @@ fn draw_wide_grid(v: &mut View, m: &WideMetrics, entries: &[LibraryEntry], brows
         v.state.library.bili.is_loading(&v.state.library.query)
     } else if douyin_mode {
         v.state.library.douyin.is_loading(&v.state.library.query)
+    } else if maccms_mode {
+        v.state.library.maccms.is_loading(&v.state.library.query)
     } else {
         false
     };
-    if (bili_mode || douyin_mode)
+    if (bili_mode || douyin_mode || maccms_mode)
         && max_scroll > 40.0
         && target_scroll >= max_scroll - 96.0
         && !load_more_requested
@@ -1943,7 +1973,8 @@ fn draw_wide_grid(v: &mut View, m: &WideMetrics, entries: &[LibraryEntry], brows
     }
 
     let normal = normal_entry_count(entries);
-    let show_progress_pill = bili_mode || douyin_mode || v.state.library.global_history_mode();
+    let show_progress_pill =
+        bili_mode || douyin_mode || maccms_mode || v.state.library.global_history_mode();
     let old_clip = v.ui.clip_rect();
     v.ui.set_clip_rect(old_clip.intersect(clip));
     for (i, entry) in entries.iter().enumerate() {
@@ -2850,13 +2881,15 @@ fn library_search_placeholder(library: &crate::model::library::LibraryOverlay) -
         SEARCH_PLACEHOLDER_DOUYIN
     } else if library.hongguo_mode() {
         SEARCH_PLACEHOLDER_HONGGUO
+    } else if library.maccms_mode() {
+        SEARCH_PLACEHOLDER_MACCMS
     } else {
         SEARCH_PLACEHOLDER
     }
 }
 
 fn library_manual_search(library: &crate::model::library::LibraryOverlay) -> bool {
-    library.bili_mode() || library.hongguo_mode()
+    library.bili_mode() || library.hongguo_mode() || library.maccms_mode()
 }
 
 /// 手动搜索来源（B 站 / 红果短剧）的小号「搜索」按钮。
@@ -2993,6 +3026,86 @@ fn draw_breadcrumbs(v: &mut View, area: Rect, crumbs: &[(Vec<String>, String)]) 
             x += sep_w + sep_gap;
         }
     }
+}
+
+fn draw_maccms_header(v: &mut View, area: Rect, shown: usize) {
+    let summary = v
+        .state
+        .library
+        .maccms_summary()
+        .unwrap_or_else(|| format!("{shown} 部"));
+    let p = v.painter();
+    let summary_w = draw::layout(&p, &summary, theme::mono(10.0), theme::INK_4, 1.0)
+        .size()
+        .x;
+    draw::galley_in(
+        &p,
+        area,
+        draw::layout(&p, &summary, theme::mono(10.0), theme::INK_4, 1.0),
+        theme::INK_4,
+        HAlign::Right,
+    );
+    let mut left = area.left();
+    let right = (area.right() - summary_w - 12.0).max(left + 24.0);
+    let query = v.state.library.query.trim().to_owned();
+    if !query.is_empty() {
+        let title = if v.state.library.search_submitted {
+            format!("苹果 CMS 搜索「{query}」")
+        } else {
+            "苹果 CMS · 输入关键词后按 Enter 搜索".to_owned()
+        };
+        let galley = draw::layout_elided(
+            &p,
+            &title,
+            theme::medium(12.0),
+            theme::INK_2,
+            0.0,
+            (right - left).max(20.0),
+        );
+        draw::galley_in(&p, area, galley, theme::INK_2, HAlign::Left);
+        return;
+    }
+    if v.state.library.maccms.api_id.is_some() {
+        let back_rect =
+            Rect::from_min_size(Pos2::new(left, area.top()), Vec2::new(42.0, area.height()));
+        let (hover, clicked) = v.click("library-back", back_rect);
+        if clicked {
+            v.push(PlaybackAction::LibraryBack);
+        }
+        let color = draw::mix(theme::INK_3, theme::ACCENT_2, hover);
+        draw::galley_in(
+            &v.painter(),
+            back_rect,
+            draw::layout(&v.painter(), "返回", theme::regular(12.0), color, 0.0),
+            color,
+            HAlign::Left,
+        );
+        left += 46.0;
+    }
+    let title = if let Some(api_id) = v.state.library.maccms.api_id.as_deref() {
+        let name = crate::model::maccms::prefs()
+            .api(api_id)
+            .map(|api| api.display_name())
+            .unwrap_or_else(|| "未知接口".to_owned());
+        format!("苹果 CMS / {name}")
+    } else {
+        "苹果 CMS · 接口列表".to_owned()
+    };
+    let galley = draw::layout_elided(
+        &p,
+        &title,
+        theme::medium(12.0),
+        theme::INK_2,
+        0.0,
+        (right - left).max(20.0),
+    );
+    draw::galley_in(
+        &p,
+        Rect::from_min_max(Pos2::new(left, area.top()), Pos2::new(right, area.bottom())),
+        galley,
+        theme::INK_2,
+        HAlign::Left,
+    );
 }
 
 fn draw_hongguo_header(v: &mut View, area: Rect, shown: usize) {
@@ -3309,6 +3422,8 @@ fn foot_right_text(library: &crate::model::library::LibraryOverlay) -> String {
         "抖音 · 按需加载".to_owned()
     } else if library.hongguo_mode() {
         "红果短剧 · 按需加载".to_owned()
+    } else if library.maccms_mode() {
+        "苹果 CMS · 按需加载".to_owned()
     } else if source.is_local() {
         if crate::model::film::using_remote_library() {
             "来源：网络串流".to_owned()

@@ -7,7 +7,9 @@ pub mod douyin;
 pub mod draw;
 pub mod jellyfin;
 pub mod local;
+pub mod maccms;
 pub mod overlay;
+pub mod pip;
 pub mod plugins;
 pub mod rail;
 pub mod side;
@@ -79,6 +81,13 @@ where
             if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
                 actions.push(PlaybackAction::SubmitSmbShare);
             }
+        } else if state.maccms_dialog.is_some() {
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                actions.push(PlaybackAction::CloseMacCmsDialog);
+            }
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
+                actions.push(PlaybackAction::SubmitMacCmsApi);
+            }
         } else if state.local_dialog.is_some() {
             if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
                 actions.push(PlaybackAction::CloseLocalDialog);
@@ -114,7 +123,9 @@ where
             actions.push(PlaybackAction::LibraryBack);
         }
         if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
-            let manual_source = state.library.bili_mode() || state.library.hongguo_mode();
+            let manual_source = state.library.bili_mode()
+                || state.library.hongguo_mode()
+                || state.library.maccms_mode();
             if manual_source && !query_empty && !state.library.search_submitted {
                 actions.push(PlaybackAction::SubmitLibrarySearch);
             } else {
@@ -169,6 +180,9 @@ where
         }
         if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::S)) {
             actions.push(PlaybackAction::ToggleSubtitles);
+        }
+        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::P)) {
+            actions.push(PlaybackAction::TogglePip);
         }
     }
 
@@ -297,6 +311,7 @@ where
             || state.bilibili_dialog.is_some()
             || state.douyin_dialog.is_some()
             || state.smb_dialog.is_some()
+            || state.maccms_dialog.is_some()
             || state.local_dialog.is_some();
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);
         if dialog_open {
@@ -319,6 +334,10 @@ where
     if state.plugins_open && state.smb_dialog.is_some() {
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);
         smb::draw(&mut view, rect);
+    }
+    if state.plugins_open && state.maccms_dialog.is_some() {
+        let mut view = View::new(ui, assets, state, &mut actions, compact, now);
+        maccms::draw(&mut view, rect);
     }
     if state.plugins_open && state.local_dialog.is_some() {
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);

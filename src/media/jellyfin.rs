@@ -170,6 +170,16 @@ pub struct AuthSession {
     pub username: String,
 }
 
+/// 一次播放进度上报所需的上下文（开始 / 进度 / 停止共用）。
+#[derive(Clone, Copy, Debug)]
+pub struct PlaybackReport<'a> {
+    pub token: &'a str,
+    pub user_id: &'a str,
+    pub item_id: &'a str,
+    pub session_id: &'a str,
+    pub position_secs: u64,
+}
+
 /// 拉取到的远程电影（尚未转换为界面 `Film`）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteFilm {
@@ -189,6 +199,8 @@ pub struct RemoteFilm {
     pub file_name: String,
     pub stream_url: String,
     pub poster_url: Option<String>,
+    /// 服务端 `UserData` 中记录的续播位置（秒）；已看完或无记录时为 0。
+    pub playback_position_secs: u32,
 }
 
 /// 片库导航节点类型（媒体库、文件夹、剧集、季、合集、可播放影片）。
@@ -399,6 +411,98 @@ impl JellyfinClient {
             return Err(JellyfinError::Unauthorized);
         }
         self.api_json("GET", "/System/Info", Some(token), None)
+            .map(|_| ())
+    }
+
+    /// 向 Jellyfin / Emby 上报播放开始（`POST /Sessions/Playing`）。
+    pub fn report_playback_start(&self, report: &PlaybackReport<'_>) -> Result<(), JellyfinError> {
+        let mut body = self.playback_progress_body(report, false, None);
+        if let Some(map) = body.as_object_mut() {
+            map.insert("CanSeek".to_owned(), serde_json::Value::Bool(true));
+        }
+        self.post_playback_report("/Sessions/Playing", report.token, &body)
+    }
+
+    /// 向 Jellyfin / Emby 上报播放进度 / 暂停 / 恢复（`POST /Sessions/Playing/Progress`）。
+    pub fn report_playback_progress(
+        &self,
+        report: &PlaybackReport<'_>,
+        paused: bool,
+        event_name: &str,
+    ) -> Result<(), JellyfinError> {
+        let body = self.playback_progress_body(report, paused, Some(event_name));
+        self.post_playback_report("/Sessions/Playing/Progress", report.token, &body)
+    }
+
+    /// 向 Jellyfin / Emby 上报播放停止 / 播完（`POST /Sessions/Playing/Stopped`）。
+    pub fn report_playback_stopped(
+        &self,
+        report: &PlaybackReport<'_>,
+    ) -> Result<(), JellyfinError> {
+        let ticks = report.position_secs.saturating_mul(10_000_000) as i64;
+        let mut body = serde_json::json!({
+            "ItemId": report.item_id,
+            "MediaSourceId": report.item_id,
+            "PlayMethod": "DirectPlay",
+            "PlaySessionId": report.session_id,
+            "PositionTicks": ticks,
+        });
+        if let Some(map) = body.as_object_mut() {
+            if !report.user_id.trim().is_empty() {
+                map.insert(
+                    "UserId".to_owned(),
+                    serde_json::Value::String(report.user_id.trim().to_owned()),
+                );
+            }
+            map.insert("Failed".to_owned(), serde_json::Value::Bool(false));
+        }
+        self.post_playback_report("/Sessions/Playing/Stopped", report.token, &body)
+    }
+
+    fn playback_progress_body(
+        &self,
+        report: &PlaybackReport<'_>,
+        paused: bool,
+        event_name: Option<&str>,
+    ) -> serde_json::Value {
+        let ticks = report.position_secs.saturating_mul(10_000_000) as i64;
+        let mut body = serde_json::json!({
+            "ItemId": report.item_id,
+            "MediaSourceId": report.item_id,
+            "PlayMethod": "DirectPlay",
+            "PlaySessionId": report.session_id,
+            "PositionTicks": ticks,
+            "IsPaused": paused,
+            "IsMuted": false,
+        });
+        if let Some(map) = body.as_object_mut() {
+            if !report.user_id.trim().is_empty() {
+                map.insert(
+                    "UserId".to_owned(),
+                    serde_json::Value::String(report.user_id.trim().to_owned()),
+                );
+            }
+            if let Some(event_name) = event_name {
+                map.insert(
+                    "EventName".to_owned(),
+                    serde_json::Value::String(event_name.to_owned()),
+                );
+            }
+        }
+        body
+    }
+
+    fn post_playback_report(
+        &self,
+        path: &str,
+        token: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), JellyfinError> {
+        if token.trim().is_empty() {
+            return Err(JellyfinError::Unauthorized);
+        }
+        let text = body.to_string();
+        self.api_json("POST", path, Some(token), Some((&text, "application/json")))
             .map(|_| ())
     }
 
@@ -704,6 +808,15 @@ impl JellyfinClient {
     }
 
     /// 下载海报（优先 16:9 Backdrop，其次 Primary）；返回原始图片字节。
+    /// 按 `(影片 id, 封面 URL)` 下载一组海报，供可视队列条目按需补图。
+    pub fn fetch_posters_by_jobs(
+        &self,
+        token: &str,
+        jobs: &[(String, String)],
+    ) -> Vec<DownloadedPoster> {
+        download_posters(self, token, jobs).0
+    }
+
     pub fn download_poster(&self, token: &str, url: &str) -> Result<Vec<u8>, JellyfinError> {
         let req = self
             .agent
@@ -832,6 +945,8 @@ impl JellyfinClient {
             .map(|t| (t / 10_000_000) as u32)
             .unwrap_or(0);
         let size_bytes = source.and_then(|s| s.size).filter(|s| *s > 0);
+        let playback_position_secs =
+            resume_position_from_user_data(item.user_data.as_ref(), duration_secs);
         let path_name = item
             .path
             .as_deref()
@@ -859,6 +974,7 @@ impl JellyfinClient {
             file_name,
             stream_url,
             poster_url,
+            playback_position_secs,
         }
     }
 
@@ -1261,6 +1377,30 @@ fn item_kind(raw: Option<&str>) -> Option<RemoteNodeKind> {
     }
 }
 
+fn resume_position_from_user_data(user_data: Option<&UserDataDto>, duration_secs: u32) -> u32 {
+    let Some(user_data) = user_data else {
+        return 0;
+    };
+    if user_data.played.unwrap_or(false) {
+        return 0;
+    }
+    let ticks = user_data.playback_position_ticks.unwrap_or(0).max(0);
+    let mut secs = (ticks / 10_000_000) as u64;
+    if secs == 0 {
+        if let Some(percent) = user_data
+            .played_percentage
+            .filter(|p| p.is_finite() && *p > 0.0 && *p < 100.0)
+        {
+            secs = ((duration_secs as f64) * percent / 100.0).round().max(0.0) as u64;
+        }
+    }
+    if duration_secs > 0 {
+        secs.min(duration_secs.saturating_sub(1) as u64) as u32
+    } else {
+        secs.min(u32::MAX as u64) as u32
+    }
+}
+
 fn media_browser_auth(kind: ServerKind, token: Option<&str>) -> String {
     let mut header = format!(
         "{} Client=\"{CLIENT_NAME}\", Device=\"MoBanPlayer\", DeviceId=\"shutter-desktop\", Version=\"{CLIENT_VERSION}\"",
@@ -1405,6 +1545,15 @@ struct ItemDto {
     people: Option<Vec<PersonDto>>,
     studios: Option<Vec<StudioDto>>,
     media_sources: Option<Vec<MediaSourceDto>>,
+    user_data: Option<UserDataDto>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+struct UserDataDto {
+    playback_position_ticks: Option<i64>,
+    played_percentage: Option<f64>,
+    played: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]

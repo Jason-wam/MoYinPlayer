@@ -716,6 +716,64 @@ impl SmbDialog {
     }
 }
 
+/// 苹果 CMS 接口管理对话框：左侧管理多个接口，右侧添加或编辑单个 API 地址。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacCmsDialog {
+    /// 正在编辑已有接口时为其 id；`None` 表示新增。
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub url: String,
+    pub message: Option<JellyfinFormMessage>,
+    pub list_offset: usize,
+}
+
+impl MacCmsDialog {
+    pub fn from_runtime() -> Self {
+        let count = crate::model::maccms::prefs().apis.len();
+        let message = if count == 0 {
+            JellyfinFormMessage::info(
+                "可添加多个苹果 CMS 接口；填写地址后即可按需浏览，兼容 JSON 与 XML 返回",
+            )
+        } else {
+            JellyfinFormMessage::success(format!("已配置 {count} 个接口 · 在片库中进入接口浏览"))
+        };
+        Self {
+            editing_id: None,
+            name: String::new(),
+            url: String::new(),
+            message: Some(message),
+            list_offset: 0,
+        }
+    }
+
+    pub fn edit(api: &crate::model::maccms::MacCmsApi) -> Self {
+        Self {
+            editing_id: Some(api.id.clone()),
+            name: api.name.clone(),
+            url: api.url.clone(),
+            message: Some(JellyfinFormMessage::info("修改后保存即可生效")),
+            list_offset: 0,
+        }
+    }
+
+    pub fn submit_label(&self) -> &'static str {
+        if self.editing_id.is_some() {
+            "保存修改"
+        } else {
+            "添加接口"
+        }
+    }
+
+    pub fn draft_api(&self, id: String) -> Result<crate::model::maccms::MacCmsApi, String> {
+        crate::model::maccms::MacCmsApi {
+            id,
+            name: self.name.trim().to_owned(),
+            url: self.url.trim().to_owned(),
+        }
+        .validated()
+    }
+}
+
 /// 本地片库目录配置对话框：草稿目录列表，支持添加多个文件夹，提交时写入本地片库配置并扫描。
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalDialog {
@@ -773,6 +831,10 @@ pub enum PlaybackAction {
     ToggleImmersive,
     /// 切换「全窗口」播放：画面铺满应用窗口，控制面板悬浮在窗口中央。
     ToggleWindowFill,
+    /// 打开 / 关闭画中画迷你窗口。
+    TogglePip,
+    /// 关闭画中画迷你窗口并回到主窗口（系统关闭按钮 / 迷你窗关闭按钮）。
+    ClosePip,
     /// 键盘 ↑/↓ 调节音量（步进值，正数增大）。
     VolumeStep(i32),
     ShowNotice(Notice),
@@ -822,6 +884,8 @@ pub enum PlaybackAction {
     /// 打开 / 关闭「片库插件」管理面板。
     OpenPluginPanel,
     ClosePluginPanel,
+    /// 插件面板来源列表的滚动起始索引（窗口较矮时按行滚动）。
+    SetPluginScroll(usize),
     /// 切换当前片库来源（本地 / Jellyfin / Emby / Bilibili）。
     SwitchSource(SourceId),
     /// 启用 / 停用在线插件（本地片库不可停用）。
@@ -892,6 +956,21 @@ pub enum PlaybackAction {
     SubmitLocalDirs,
     /// 滚动 SMB 共享列表（相对条数）。
     ScrollSmbList(i32),
+    /// 关闭苹果 CMS 接口管理对话框。
+    CloseMacCmsDialog,
+    /// 苹果 CMS 接口对话框：切到新增表单。
+    NewMacCmsApi,
+    /// 苹果 CMS 接口对话框：编辑已有接口。
+    EditMacCmsApi(String),
+    /// 苹果 CMS 接口对话框：删除接口。
+    DeleteMacCmsApi(String),
+    /// 苹果 CMS 接口对话框：修改名称 / 地址。
+    SetMacCmsName(String),
+    SetMacCmsUrl(String),
+    /// 苹果 CMS 接口对话框：保存当前草稿接口。
+    SubmitMacCmsApi,
+    /// 苹果 CMS 接口对话框：滚动接口列表（按行）。
+    ScrollMacCmsList(i32),
     /// 片库浏览器按 SMB 共享筛选（None 表示全部共享）。
     SetSmbShareFilter(Option<String>),
     /// 点击播放器下方合集栏里的某一集（按影片 id）。
@@ -935,6 +1014,8 @@ pub struct PlaybackState {
     pub immersive: bool,
     /// 窗口内播放器模式：不进入系统全屏，但画面铺满窗口并使用悬浮控制面板。
     pub window_fill: bool,
+    /// 画中画迷你窗口是否开启（置顶小窗与主窗口共享播放器与画面）。
+    pub pip: bool,
     pub library: LibraryOverlay,
     /// 窄屏单栏布局的整页滚动偏移（宽屏下不使用）。
     pub page_scroll: f32,
@@ -956,6 +1037,8 @@ pub struct PlaybackState {
     pub plugins_open: bool,
     /// 插件面板底部当前展开的接入说明所属来源。
     pub plugin_hint: Option<SourceId>,
+    /// 「片库插件」列表滚动后的首行来源索引（窗口偏矮时只展示可见行）。
+    pub plugin_list_start: usize,
     /// Jellyfin 连接配置对话框（模态，叠加在插件面板之上）。
     pub jellyfin_dialog: Option<JellyfinDialog>,
     /// Bilibili 扫码登录对话框（模态，叠加在插件面板之上，P5）。
@@ -964,6 +1047,8 @@ pub struct PlaybackState {
     pub douyin_dialog: Option<DouyinDialog>,
     /// SMB / 局域网共享管理对话框（模态，叠加在插件面板之上）。
     pub smb_dialog: Option<SmbDialog>,
+    /// 苹果 CMS 接口管理对话框（模态，叠加在插件面板之上）。
+    pub maccms_dialog: Option<MacCmsDialog>,
     /// 本地片库扫描目录（持久化到 config.local_dirs）。
     pub local_dirs: Vec<String>,
     /// 本地片库是否正在后台扫描（用于空片库时显示加载提示）。
@@ -1015,6 +1100,7 @@ impl Default for PlaybackState {
             popover: None,
             immersive: false,
             window_fill: false,
+            pip: false,
             library: LibraryOverlay::default(),
             page_scroll: 0.0,
             queue_scroll: 0.0,
@@ -1026,10 +1112,12 @@ impl Default for PlaybackState {
             collection: None,
             plugins_open: false,
             plugin_hint: None,
+            plugin_list_start: 0,
             jellyfin_dialog: None,
             bilibili_dialog: None,
             douyin_dialog: None,
             smb_dialog: None,
+            maccms_dialog: None,
             local_dirs: Vec::new(),
             local_scanning: false,
             local_dialog: None,
@@ -1146,6 +1234,7 @@ impl PlaybackState {
             danmaku: self.danmaku.settings,
             play_history: history::records(),
             smb: crate::model::smb::prefs(),
+            maccms: crate::model::maccms::prefs(),
         }
     }
 
@@ -1160,6 +1249,9 @@ impl PlaybackState {
             }
             if film::active_source() == SourceId::Smb {
                 return &film::SMB_EMPTY_FILM;
+            }
+            if film::active_source() == SourceId::AppleCms {
+                return &film::EMPTY_FILM;
             }
             return &film::FILMS[0];
         }
@@ -1925,6 +2017,22 @@ impl PlaybackState {
                 };
                 self.show_toast(msg, now);
             }
+            PlaybackAction::TogglePip => {
+                self.pip = !self.pip;
+                if self.pip {
+                    // 画中画本身是置顶小窗；如果主窗口正处于沉浸全屏，先退回窗口模式。
+                    self.immersive = false;
+                }
+                let msg = if self.pip {
+                    "已打开画中画"
+                } else {
+                    "已关闭画中画"
+                };
+                self.show_toast(msg, now);
+            }
+            PlaybackAction::ClosePip => {
+                self.pip = false;
+            }
             PlaybackAction::ShowNotice(notice) => {
                 self.show_toast(notice.text(), now);
             }
@@ -2021,6 +2129,44 @@ impl PlaybackState {
                             };
                             self.install_browse_queue(source, &films, feed);
                         }
+                        if source == SourceId::AppleCms {
+                            if !film.path.trim().is_empty()
+                                || super::maccms::collection_for_film_id(film.id).is_some()
+                            {
+                                let films: Vec<Film> = entries
+                                    .iter()
+                                    .filter_map(|entry| match entry {
+                                        LibraryEntry::Film(item) => Some(**item),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                let films = if films.iter().any(|item| item.id == film.id) {
+                                    films
+                                } else {
+                                    vec![**film]
+                                };
+                                // 列表里是多集剧集的系列条目：用第 1 集条目替换当前队列后直接起播。
+                                if let Some(collection) =
+                                    super::maccms::collection_for_film_id(film.id)
+                                {
+                                    if let Some(first) = collection.films.first().copied() {
+                                        self.install_browse_queue(
+                                            SourceId::AppleCms,
+                                            &collection.films,
+                                            None,
+                                        );
+                                        if let Some(index) = super::library::index_of(&first) {
+                                            self.apply(PlaybackAction::PlayLibraryFilm(index), now);
+                                        }
+                                        return;
+                                    }
+                                }
+                                self.install_browse_queue(SourceId::AppleCms, &films, None);
+                            } else {
+                                self.show_toast("该条目缺少播放地址，无法播放", now);
+                                return;
+                            }
+                        }
                         if let Some(film_index) = super::library::index_of(film) {
                             self.apply(PlaybackAction::PlayLibraryFilm(film_index), now);
                         }
@@ -2032,7 +2178,9 @@ impl PlaybackState {
                         self.library.reveal = false;
                     }
                     Some(LibraryEntry::BiliMore) => {
-                        if self.library.hongguo_mode() {
+                        if self.library.maccms_mode() {
+                            self.library.maccms.request_more();
+                        } else if self.library.hongguo_mode() {
                             self.library.hongguo.request_more();
                         } else if self.library.douyin_mode() {
                             self.library.douyin.request_more();
@@ -2041,7 +2189,9 @@ impl PlaybackState {
                         }
                     }
                     Some(LibraryEntry::BiliStatus { retry: true, .. }) => {
-                        if self.library.hongguo_mode() {
+                        if self.library.maccms_mode() {
+                            self.library.maccms.retry();
+                        } else if self.library.hongguo_mode() {
                             self.library.hongguo.retry();
                         } else if self.library.douyin_mode() {
                             self.library.douyin.retry();
@@ -2143,7 +2293,8 @@ impl PlaybackState {
                     .filter(|view| view.films.iter().any(|film| film.id == film_id.as_str()))
                     .or_else(|| super::bilibili::collection_for_film_id(&film_id))
                     .or_else(|| super::douyin::collection_for_film_id(&film_id))
-                    .or_else(|| super::hongguo::collection_for_film_id(&film_id));
+                    .or_else(|| super::hongguo::collection_for_film_id(&film_id))
+                    .or_else(|| super::maccms::collection_for_film_id(&film_id));
                 if let Some(collection) = collection {
                     let source = collection.source;
                     let films = collection.films;
@@ -2167,20 +2318,27 @@ impl PlaybackState {
                 self.library.close();
                 self.plugins_open = true;
                 self.plugin_hint = None;
+                self.plugin_list_start = SourceId::ALL
+                    .iter()
+                    .position(|source| *source == plugin::active())
+                    .unwrap_or(0);
                 self.jellyfin_dialog = None;
                 self.bilibili_dialog = None;
                 self.douyin_dialog = None;
                 self.smb_dialog = None;
                 self.local_dialog = None;
+                self.maccms_dialog = None;
             }
             PlaybackAction::ClosePluginPanel => {
                 self.plugins_open = false;
                 self.plugin_hint = None;
+                self.plugin_list_start = 0;
                 self.jellyfin_dialog = None;
                 self.bilibili_dialog = None;
                 self.douyin_dialog = None;
                 self.smb_dialog = None;
                 self.local_dialog = None;
+                self.maccms_dialog = None;
             }
             PlaybackAction::SwitchSource(source) => {
                 if !plugin::is_enabled(source) {
@@ -2224,6 +2382,9 @@ impl PlaybackState {
                         if source == SourceId::Smb {
                             self.smb_dialog = None;
                         }
+                        if source == SourceId::AppleCms {
+                            self.maccms_dialog = None;
+                        }
                         self.show_toast(format!("已停用 {}，已切回本地片库", source.name()), now);
                     } else {
                         if self.plugin_hint == Some(source) {
@@ -2245,9 +2406,15 @@ impl PlaybackState {
                         if source == SourceId::Smb {
                             self.smb_dialog = None;
                         }
+                        if source == SourceId::AppleCms {
+                            self.maccms_dialog = None;
+                        }
                         self.show_toast(format!("{}：已停用", source.name()), now);
                     }
                 }
+            }
+            PlaybackAction::SetPluginScroll(start) => {
+                self.plugin_list_start = start.min(SourceId::ALL.len().saturating_sub(1));
             }
             PlaybackAction::OpenPluginSetup(source) => {
                 if source.is_local() {
@@ -2256,6 +2423,7 @@ impl PlaybackState {
                     self.bilibili_dialog = None;
                     self.douyin_dialog = None;
                     self.smb_dialog = None;
+                    self.maccms_dialog = None;
                     self.local_dialog = Some(LocalDialog::from_dirs(&self.local_dirs));
                 } else if !plugin::is_enabled(source) {
                     self.plugin_hint = Some(source);
@@ -2265,6 +2433,7 @@ impl PlaybackState {
                     self.bilibili_dialog = None;
                     self.douyin_dialog = None;
                     self.smb_dialog = None;
+                    self.maccms_dialog = None;
                     self.local_dialog = None;
                     self.jellyfin_dialog = Some(JellyfinDialog::for_source(source));
                 } else if source == SourceId::Bilibili {
@@ -2273,6 +2442,7 @@ impl PlaybackState {
                     self.douyin_dialog = None;
                     self.smb_dialog = None;
                     self.local_dialog = None;
+                    self.maccms_dialog = None;
                     self.bilibili_dialog = Some(BilibiliDialog::from_runtime());
                 } else if matches!(source, SourceId::Douyin | SourceId::DouyinJingxuan) {
                     self.plugin_hint = None;
@@ -2280,6 +2450,7 @@ impl PlaybackState {
                     self.bilibili_dialog = None;
                     self.smb_dialog = None;
                     self.local_dialog = None;
+                    self.maccms_dialog = None;
                     self.douyin_dialog = Some(DouyinDialog::from_runtime());
                 } else if source == SourceId::Smb {
                     self.plugin_hint = None;
@@ -2288,6 +2459,14 @@ impl PlaybackState {
                     self.douyin_dialog = None;
                     self.local_dialog = None;
                     self.smb_dialog = Some(SmbDialog::from_runtime());
+                } else if source == SourceId::AppleCms {
+                    self.plugin_hint = None;
+                    self.jellyfin_dialog = None;
+                    self.bilibili_dialog = None;
+                    self.douyin_dialog = None;
+                    self.smb_dialog = None;
+                    self.local_dialog = None;
+                    self.maccms_dialog = Some(MacCmsDialog::from_runtime());
                 } else {
                     self.plugin_hint = Some(source);
                     self.show_toast("该来源已内置", now);
@@ -2643,6 +2822,104 @@ impl PlaybackState {
                     }
                     Err(err) => {
                         if let Some(dialog) = self.smb_dialog.as_mut() {
+                            dialog.message = Some(JellyfinFormMessage::error(err));
+                        }
+                    }
+                }
+            }
+            PlaybackAction::CloseMacCmsDialog => {
+                self.maccms_dialog = None;
+            }
+            PlaybackAction::NewMacCmsApi => {
+                self.maccms_dialog = Some(MacCmsDialog::from_runtime());
+            }
+            PlaybackAction::EditMacCmsApi(id) => {
+                let prefs = crate::model::maccms::prefs();
+                if let Some(api) = prefs.api(&id) {
+                    self.maccms_dialog = Some(MacCmsDialog::edit(api));
+                }
+            }
+            PlaybackAction::DeleteMacCmsApi(id) => {
+                let mut prefs = crate::model::maccms::prefs();
+                let before = prefs.apis.len();
+                prefs.apis.retain(|api| api.id != id);
+                if prefs.apis.len() == before {
+                    return;
+                }
+                let max = prefs.apis.len().saturating_sub(1);
+                crate::model::maccms::set_prefs(prefs);
+                if self.library.maccms.api_id.as_deref() == Some(id.as_str()) {
+                    self.library.maccms.back_to_root();
+                }
+                if let Some(dialog) = self.maccms_dialog.as_mut() {
+                    dialog.list_offset = dialog.list_offset.min(max);
+                    if dialog.editing_id.as_deref() == Some(id.as_str()) {
+                        dialog.editing_id = None;
+                        dialog.name.clear();
+                        dialog.url.clear();
+                    }
+                    dialog.message = Some(JellyfinFormMessage::info("已删除接口"));
+                }
+            }
+            PlaybackAction::SetMacCmsName(value) => {
+                if let Some(dialog) = self.maccms_dialog.as_mut() {
+                    dialog.name = value;
+                    dialog.message = None;
+                }
+            }
+            PlaybackAction::SetMacCmsUrl(value) => {
+                if let Some(dialog) = self.maccms_dialog.as_mut() {
+                    dialog.url = value;
+                    dialog.message = None;
+                }
+            }
+            PlaybackAction::ScrollMacCmsList(delta) => {
+                if let Some(dialog) = self.maccms_dialog.as_mut() {
+                    let max = crate::model::maccms::prefs().apis.len().saturating_sub(1);
+                    let next = (dialog.list_offset as i32 + delta).clamp(0, max as i32);
+                    dialog.list_offset = next as usize;
+                }
+            }
+            PlaybackAction::SubmitMacCmsApi => {
+                let Some(dialog) = self.maccms_dialog.as_ref() else {
+                    return;
+                };
+                let mut prefs = crate::model::maccms::prefs();
+                let id = dialog
+                    .editing_id
+                    .clone()
+                    .unwrap_or_else(|| crate::model::maccms::next_api_id(&prefs));
+                let is_new = !prefs.apis.iter().any(|api| api.id == id);
+                if is_new && prefs.apis.len() >= crate::model::maccms::MAX_APIS {
+                    if let Some(dialog) = self.maccms_dialog.as_mut() {
+                        dialog.message = Some(JellyfinFormMessage::error(format!(
+                            "最多添加 {} 个接口",
+                            crate::model::maccms::MAX_APIS
+                        )));
+                    }
+                    return;
+                }
+                match dialog.draft_api(id.clone()) {
+                    Ok(api) => {
+                        if let Some(existing) = prefs.apis.iter_mut().find(|item| item.id == id) {
+                            *existing = api.clone();
+                        } else {
+                            prefs.apis.push(api.clone());
+                        }
+                        crate::model::maccms::set_prefs(prefs);
+                        // 接口地址可能已变化：清空当前接口缓存列表，重新按需加载。
+                        if self.library.maccms.api_id.as_deref() == Some(id.as_str()) {
+                            self.library.maccms.select_api(id.clone());
+                        }
+                        if let Some(dialog) = self.maccms_dialog.as_mut() {
+                            dialog.editing_id = Some(id);
+                            dialog.name = api.name;
+                            dialog.url = api.url;
+                            dialog.message = Some(JellyfinFormMessage::success("接口已保存"));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(dialog) = self.maccms_dialog.as_mut() {
                             dialog.message = Some(JellyfinFormMessage::error(err));
                         }
                     }

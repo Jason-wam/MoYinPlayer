@@ -258,6 +258,19 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ServerState>) {
     let auth = header_value(&request, "authorization").unwrap_or_default();
     let emby_scheme = auth.starts_with("Emby ");
 
+    if method == "POST" && path.starts_with("/Sessions/Playing") {
+        if emby_scheme && token_valid(state, &request) {
+            respond(&mut stream, "204 No Content", "application/json", b"");
+        } else {
+            json_response(
+                &mut stream,
+                "401 Unauthorized",
+                serde_json::json!({ "Message": "Unauthorized" }),
+            );
+        }
+        return;
+    }
+
     if method == "POST" && path == "/Users/AuthenticateByName" {
         if !emby_scheme {
             respond(&mut stream, "400 Bad Request", "text/plain", b"bad scheme");
@@ -661,6 +674,7 @@ fn jellyfin_fetch_outcome(server_url: &str) -> FetchOutcome {
             file_name: "StarHarbor.mkv".to_owned(),
             stream_url: format!("{server_url}/Videos/jf-m1/stream?static=true"),
             poster_url: None,
+            playback_position_secs: 0,
         }],
         views: Vec::new(),
         nodes: Vec::new(),
@@ -992,4 +1006,68 @@ fn emby_dialog_renders_emby_title_and_placeholders() {
         !texts.iter().any(|t| t.contains("JELLYFIN CONNECTION")),
         "Emby 对话框不应出现 Jellyfin 标题"
     );
+}
+
+// ── 测试：Emby 播放进度上报走 /emby 前缀与 Emby 认证方案 ─────────────────
+
+#[test]
+fn emby_playback_reports_use_emby_prefix_and_scheme() {
+    let _lock = WORLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = reset_world();
+    let server = MockEmby::start();
+    let client = proto::JellyfinClient::with_kind(
+        &server.base_url(),
+        ServerKind::Emby,
+        Duration::from_secs(4),
+    )
+    .unwrap();
+
+    let report = |position_secs| proto::PlaybackReport {
+        token: "emby-api-key",
+        user_id: "emby-user-1",
+        item_id: "m1",
+        session_id: "sess-e",
+        position_secs,
+    };
+    client.report_playback_start(&report(42)).unwrap();
+    client
+        .report_playback_progress(&report(60), false, "TimeUpdate")
+        .unwrap();
+    client.report_playback_stopped(&report(72)).unwrap();
+
+    let log = server.log();
+    let posts: Vec<&String> = log
+        .iter()
+        .filter(|req| req.starts_with("POST /emby/Sessions/Playing"))
+        .collect();
+    assert_eq!(posts.len(), 3, "应通过 /emby 前缀上报三条播放状态");
+    assert!(posts[0].starts_with("POST /emby/Sessions/Playing "));
+    assert!(posts[1].starts_with("POST /emby/Sessions/Playing/Progress "));
+    assert!(posts[2].starts_with("POST /emby/Sessions/Playing/Stopped "));
+    for post in posts {
+        let auth = post
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.trim()
+                    .eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim().to_owned())
+            })
+            .unwrap_or_default();
+        assert!(
+            auth.starts_with("Emby "),
+            "Emby 上报应使用 Emby 认证方案: {auth}"
+        );
+    }
+
+    let bad = proto::PlaybackReport {
+        token: "bad-token",
+        user_id: "emby-user-1",
+        item_id: "m1",
+        session_id: "sess-e",
+        position_secs: 72,
+    };
+    let err = client.report_playback_stopped(&bad).unwrap_err();
+    assert!(err.is_auth());
 }

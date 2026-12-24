@@ -162,20 +162,33 @@ fn player_controls_visible(v: &View, keep_rect: Rect, id_key: &'static str) -> b
     }
     let ctx = v.ui.ctx();
     let id = Id::unique(("shutter", id_key));
-    let active = v.ui.input(|input| {
-        input.events.iter().any(|event| {
-            matches!(
-                event,
-                Event::PointerMoved(_)
-                    | Event::PointerButton { .. }
-                    | Event::MouseWheel { .. }
-                    | Event::Key { pressed: true, .. }
-            )
-        }) || input
-            .pointer
-            .hover_pos()
-            .is_some_and(|pos| keep_rect.contains(pos))
+    let (pointer_gone, active) = v.ui.input(|input| {
+        (
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PointerGone)),
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::PointerMoved(_)
+                        | Event::PointerButton { .. }
+                        | Event::MouseWheel { .. }
+                        | Event::Key { pressed: true, .. }
+                )
+            }) || input
+                .pointer
+                .hover_pos()
+                .is_some_and(|pos| keep_rect.contains(pos)),
+        )
     });
+    if pointer_gone {
+        // 鼠标离开窗口立即隐藏控制栏，并把活动时间回拨，避免下一帧又因未超时重新出现。
+        ctx.data_mut(|data| {
+            data.insert_temp(id, v.now - WINDOW_PLAYER_IDLE_HIDE_SECS - 1.0);
+        });
+        return false;
+    }
     let last = ctx.data_mut(|data| data.get_temp::<f64>(id));
     if active || last.is_none() {
         ctx.data_mut(|data| data.insert_temp(id, v.now));
@@ -1200,41 +1213,7 @@ fn draw_film_head(v: &mut View, rect: Rect, frame_rect: Rect) -> f32 {
     let title_top = head_top + kicker_h + 7.0;
     let head_bottom = title_top + title_line;
 
-    // 标记行
-    {
-        let p = v.painter();
-        let cy = head_top + kicker_h * 0.5;
-        let kicker_label = if film::using_remote_library() {
-            "网络串流"
-        } else {
-            film::active_source().kicker()
-        };
-        let kicker = format!("{kicker_label} · NO. {:02}", v.state.current + 1);
-        let g1 = draw::layout(&p, &kicker, theme::mono(11.0), theme::INK_3, 1.43);
-        let year = film.year.to_string();
-        let g2 = draw::layout(&p, &year, theme::mono(11.0), theme::INK_3, 1.43);
-        let director = format!("导演 {}", film.director);
-        let g3 = draw::layout(&p, &director, theme::mono(11.0), theme::INK_3, 1.43);
-        let mut cx = x;
-        for (i, g) in [g1, g2, g3].into_iter().enumerate() {
-            if i > 0 {
-                cx += 9.0;
-                draw::sep_dot(&p, Pos2::new(cx + 1.5, cy), theme::INK_4);
-                cx += 3.0 + 9.0;
-            }
-            let gw = g.size().x;
-            draw::galley_in(
-                &p,
-                Rect::from_min_size(Pos2::new(cx, head_top), Vec2::new(gw + 2.0, kicker_h)),
-                g,
-                theme::INK_3,
-                HAlign::Left,
-            );
-            cx += gw;
-        }
-    }
-
-    // 右侧操作：收藏 / 添加书签（先算宽度，标题据此限制最大宽度）
+    // 右侧操作：收藏 / 添加书签（先算宽度，标记行与标题据此限制最大宽度）
     let fav_label = if v.state.favorites[v.state.current] {
         "已收藏"
     } else {
@@ -1254,6 +1233,54 @@ fn draw_film_head(v: &mut View, rect: Rect, frame_rect: Rect) -> f32 {
         Vec2::new(fav_w, 36.0),
     );
     let title_max_w = (fav_rect.left() - x - 18.0).max(120.0);
+
+    // 标记行
+    {
+        let p = v.painter();
+        let cy = head_top + kicker_h * 0.5;
+        let kicker_label = if film::using_remote_library() {
+            "网络串流"
+        } else {
+            film::active_source().kicker()
+        };
+        let kicker = format!("{kicker_label} · NO. {:02}", v.state.current + 1);
+        let year = film.year.to_string();
+        let director = if film.director.trim().is_empty() {
+            String::new()
+        } else {
+            format!("导演 {}", film.director)
+        };
+        let segments = [kicker, year, director];
+        let max_right = (fav_rect.left() - 14.0).min(x + w).max(x + 48.0);
+        let mut cx = x;
+        for (i, label) in segments.iter().enumerate() {
+            if label.is_empty() {
+                continue;
+            }
+            if i > 0 && cx > x {
+                if cx + 22.0 >= max_right {
+                    break;
+                }
+                cx += 9.0;
+                draw::sep_dot(&p, Pos2::new(cx + 1.5, cy), theme::INK_4);
+                cx += 12.0;
+            }
+            let avail = max_right - cx;
+            if avail < 12.0 {
+                break;
+            }
+            let g = draw::layout_elided(&p, label, theme::mono(11.0), theme::INK_3, 1.43, avail);
+            let gw = g.size().x.min(avail);
+            draw::galley_in(
+                &p,
+                Rect::from_min_size(Pos2::new(cx, head_top), Vec2::new(gw + 1.0, kicker_h)),
+                g,
+                theme::INK_3,
+                HAlign::Left,
+            );
+            cx += gw;
+        }
+    }
 
     // 标题：仅显示中文片名；超出可用宽度时省略截断，不遮挡右侧按钮。
     {
@@ -1705,7 +1732,7 @@ fn tools_metrics(
     let audio_w = if show_audio { pill_w("音轨") } else { 0.0 };
     let rate_g = draw::layout(p, rate_text, theme::regular(12.0), theme::INK_2, 0.0);
     let rate_w = 9.0 + rate_g.size().x + 9.0;
-    let mut items_w = vec![rate_w, 36.0];
+    let mut items_w = vec![rate_w, 36.0, 36.0];
     if show_window {
         items_w.push(36.0);
     }
@@ -2176,6 +2203,59 @@ fn draw_tools(
         gear_rect.center(),
         18.0,
         draw::mix(theme::INK_2, theme::INK, hover),
+    );
+    x += 36.0 + 2.0;
+
+    // 画中画：打开置顶迷你窗口，与主播放器共享画面与状态。
+    let pip_rect = Rect::from_center_size(Pos2::new(x + 18.0, cy), Vec2::new(36.0, 36.0));
+    let (hover, clicked) = v.click("ctl-pip", pip_rect);
+    if clicked {
+        v.push(PlaybackAction::TogglePip);
+    }
+    let p = v.painter();
+    let active = v.state.pip;
+    if active {
+        p.circle_filled(pip_rect.center(), 18.0, theme::accent_soft());
+        p.circle_stroke(
+            pip_rect.center(),
+            18.0,
+            Stroke::new(1.0, theme::accent_line()),
+        );
+    } else if hover > 0.0 {
+        p.circle_filled(
+            pip_rect.center(),
+            18.0,
+            theme::ink_alpha((18.0 * hover) as u8),
+        );
+        p.circle_stroke(
+            pip_rect.center(),
+            18.0,
+            Stroke::new(1.0, theme::with_alpha(theme::line(), (26.0 * hover) as u8)),
+        );
+    }
+    let pip_fg = if active {
+        theme::ACCENT
+    } else {
+        draw::mix(theme::INK_2, theme::INK, hover)
+    };
+    let pip_c = pip_rect.center();
+    let pip_outer = Rect::from_min_size(
+        Pos2::new(pip_c.x - 9.0, pip_c.y - 7.0),
+        Vec2::new(18.0, 14.0),
+    );
+    p.rect_stroke(
+        pip_outer,
+        CornerRadius::same(2),
+        Stroke::new(1.5, pip_fg),
+        StrokeKind::Inside,
+    );
+    p.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(pip_outer.right() - 8.0, pip_outer.bottom() - 6.0),
+            Vec2::new(6.5, 4.5),
+        ),
+        CornerRadius::same(1),
+        pip_fg,
     );
     x += 36.0 + 2.0;
 

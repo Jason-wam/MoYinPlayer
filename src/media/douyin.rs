@@ -1168,7 +1168,12 @@ impl DouyinClient {
             .take(POSTER_LIMIT)
             .map(|video| (cover_key(&video.aweme_id), video.cover_url.clone()))
             .collect();
-        self.download_covers(&jobs).0
+        self.fetch_posters_by_jobs(&jobs)
+    }
+
+    /// 按 `(影片 id, 封面 URL)` 精确下载封面，供可视队列条目按需补图。
+    pub fn fetch_posters_by_jobs(&self, jobs: &[(String, String)]) -> Vec<DownloadedDouyinCover> {
+        self.download_covers(jobs).0
     }
 
     /// 拉取弹幕（`/aweme/v1/web/danmaku/get_v2/`）。

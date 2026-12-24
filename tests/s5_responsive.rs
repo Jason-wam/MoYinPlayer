@@ -494,6 +494,19 @@ fn narrow_window_player_fills_window_with_bottom_bar_and_auto_hide() {
     let texts = h.texts();
     assert!(has_text(&texts, "1.0×"), "移动鼠标后悬浮控制应重新显示");
 
+    // 鼠标离开窗口：当帧立即隐藏控制层，且后续帧不会重新闪现。
+    h.run(vec![Event::PointerGone], DT);
+    let texts = h.texts();
+    assert!(!has_text(&texts, "1.0×"), "鼠标离开窗口时控制层应立即隐藏");
+    h.frame();
+    assert!(
+        !has_text(&h.texts(), "1.0×"),
+        "鼠标仍在窗口外时控制层不应重新闪现"
+    );
+    h.run(vec![Event::PointerMoved(Pos2::new(160.0, 120.0))], DT);
+    let texts = h.texts();
+    assert!(has_text(&texts, "1.0×"), "鼠标回到窗口后控制层应重新显示");
+
     // 点击画面暂停后鼠标保持静止，控制栏同样自动隐藏；再次移动鼠标重新显示。
     h.click(Pos2::new(80.0, 80.0));
     assert!(!h.state.playing);
@@ -536,6 +549,25 @@ fn fullscreen_controls_hide_when_pointer_idle_and_reappear_on_move() {
     assert!(
         has_text(&texts, "1.0×"),
         "全屏状态下移动鼠标应重新显示控制栏"
+    );
+
+    // 全屏时鼠标离开窗口同样立即隐藏控制栏，返回窗口后恢复。
+    h.run(vec![Event::PointerGone], DT);
+    let texts = h.texts();
+    assert!(
+        !has_text(&texts, "1.0×"),
+        "全屏下鼠标离开窗口时控制栏应立即隐藏"
+    );
+    h.frame();
+    assert!(
+        !has_text(&h.texts(), "1.0×"),
+        "全屏下鼠标仍在窗口外时控制栏不应重新闪现"
+    );
+    h.run(vec![Event::PointerMoved(Pos2::new(320.0, 220.0))], DT);
+    let texts = h.texts();
+    assert!(
+        has_text(&texts, "1.0×"),
+        "全屏下鼠标回到窗口后控制栏应重新显示"
     );
 }
 
@@ -755,6 +787,41 @@ fn wide_queue_wheel_scrolls_within_side_viewport() {
     // 向上滚回起点，不出现负值。
     h.wheel(over_queue, 2000.0);
     assert_eq!(h.state.queue_scroll, 0.0);
+}
+
+#[test]
+fn wide_queue_scrollbar_supports_drag_and_track_click() {
+    // 1440 宽三栏布局 + 520 高度：队列超出可视区，滚动条可点击 / 拖动快速定位。
+    let mut h = Harness::new(1440.0, 520.0);
+    let geo = ui::shell_geometry(h.size());
+    let queue_count = h.state.queue_count();
+    let viewport = ui::side::queue_viewport(geo.side, false, queue_count);
+    let max_scroll = ui::side::queue_max_scroll(geo.side, false, queue_count);
+    assert!(max_scroll > 100.0);
+    let rows_h = ui::side::queue_rows_height(queue_count);
+    let thumb_h = (viewport.height() * viewport.height() / rows_h)
+        .max(24.0)
+        .min(viewport.height());
+    let x = viewport.right() - 6.0;
+
+    // 从顶部滑块向下拖动到接近底部：队列快速滚到末尾。
+    let from = Pos2::new(x, viewport.top() + thumb_h * 0.5);
+    let to = Pos2::new(x, viewport.bottom() - 4.0);
+    h.drag(from, to);
+    assert!(
+        h.state.queue_scroll > max_scroll * 0.8,
+        "拖动滚动条应快速滚动到接近底部: scroll={} max={max_scroll}",
+        h.state.queue_scroll
+    );
+    assert!(h.state.queue_scroll <= max_scroll + 0.01);
+
+    // 点击轨道顶部：立即跳回顶部。
+    h.click(Pos2::new(x, viewport.top() + 2.0));
+    assert!(
+        h.state.queue_scroll < 1.0,
+        "点击轨道顶部应跳回队列开头: scroll={}",
+        h.state.queue_scroll
+    );
 }
 
 #[test]

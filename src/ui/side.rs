@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{CornerRadius, Galley, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use eframe::egui::{
+    CornerRadius, Galley, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
 
 use crate::model::film::{self, format_clock, format_duration};
 use crate::model::playback::{PlaybackAction, PlaybackState, SideTab};
@@ -231,6 +233,14 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
     }
     let pointer = v.ui.input(|input| input.pointer.interact_pos());
 
+    // 滚动条轨道（内容超出视口时出现）：右侧 12px 可点击 / 拖动快速定位。
+    let scrollbar_hit = (max_scroll > 0.0 && viewport.height() > 8.0).then(|| {
+        Rect::from_min_size(
+            Pos2::new(viewport.right() - 12.0, viewport.top()),
+            Vec2::new(12.0, viewport.height()),
+        )
+    });
+
     // 队列列表：限制在可视区域内裁切绘制
     let old_clip = v.ui.clip_rect();
     v.ui.set_clip_rect(viewport.intersect(old_clip));
@@ -251,7 +261,11 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
         let active = film_index == v.state.current;
         let (hover, clicked) = v.click(("queue-item", film_index), row);
         // 只有指针确实在队列可视区域内时才接受点击，避免点到下方页脚时误触滚出视口的行。
-        if clicked && pointer.is_some_and(|pos| viewport.contains(pos)) {
+        if clicked
+            && pointer.is_some_and(|pos| {
+                viewport.contains(pos) && !scrollbar_hit.is_some_and(|track| track.contains(pos))
+            })
+        {
             v.push(PlaybackAction::SelectFilm {
                 index: film_index,
                 autoplay: true,
@@ -362,17 +376,86 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
     }
     v.ui.set_clip_rect(old_clip);
 
-    // 队列滚动指示条（仅内容超出可视区时出现）
-    if max_scroll > 0.0 && viewport.height() > 8.0 {
-        let p = v.painter();
-        let thumb_h = (viewport.height() * viewport.height() / rows_h).max(24.0);
-        let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = viewport.top() + ratio * (viewport.height() - thumb_h);
-        let thumb = Rect::from_min_size(
-            Pos2::new(viewport.right() - 3.0, thumb_y),
-            Vec2::new(3.0, thumb_h),
+    // 队列滚动条：支持点击轨道快速跳转与拖动滑块连续滚动（内容超出可视区时出现）。
+    if let Some(track) = scrollbar_hit {
+        let thumb_h = (viewport.height() * viewport.height() / rows_h)
+            .max(24.0)
+            .min(viewport.height());
+        let travel = (track.height() - thumb_h).max(1.0);
+        let initial_ratio = (scroll / max_scroll).clamp(0.0, 1.0);
+        let initial_thumb_y = track.top() + initial_ratio * travel;
+        let initial_thumb = Rect::from_min_size(
+            Pos2::new(track.right() - 6.0, initial_thumb_y),
+            Vec2::new(4.0, thumb_h),
         );
-        p.rect_filled(thumb, CornerRadius::same(2), theme::rgba(235, 244, 240, 36));
+        let (resp, hover) =
+            v.hover_with(("queue-scrollbar", 0usize), track, Sense::click_and_drag());
+        let grab_id = Id::unique(("shutter", "queue-scrollbar-grab"));
+        let pointer_pos = resp.interact_pointer_pos();
+        if resp.drag_started() {
+            if let Some(pos) = pointer_pos {
+                let offset = if initial_thumb.contains(pos) {
+                    (pos.y - initial_thumb_y).clamp(0.0, thumb_h)
+                } else {
+                    thumb_h * 0.5
+                };
+                v.ui.ctx()
+                    .data_mut(|data| data.insert_temp(grab_id, offset));
+            }
+        }
+        if resp.clicked() || resp.dragged() {
+            if let Some(pos) = pointer_pos {
+                let grab = if resp.dragged() {
+                    v.ui.ctx()
+                        .data_mut(|data| data.get_temp::<f32>(grab_id))
+                        .unwrap_or(thumb_h * 0.5)
+                } else {
+                    thumb_h * 0.5
+                };
+                let top = (pos.y - grab - track.top()).clamp(0.0, travel);
+                let target = (top / travel * max_scroll).clamp(0.0, max_scroll);
+                if (target - scroll).abs() > 0.01 {
+                    v.push(PlaybackAction::SetQueueScroll(target));
+                    scroll = target;
+                }
+            }
+        }
+
+        let p = v.painter();
+        let active = resp.dragged() || resp.is_pointer_button_down_on();
+        let hovered = hover > 0.01;
+        if hovered || active {
+            let rail = Rect::from_min_size(
+                Pos2::new(viewport.right() - 9.0, viewport.top() + 2.0),
+                Vec2::new(6.0, (viewport.height() - 4.0).max(0.0)),
+            );
+            p.rect_filled(rail, CornerRadius::same(3), theme::rgba(235, 244, 240, 16));
+        }
+        let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = track.top() + ratio * travel;
+        let thumb_w = if active {
+            5.0
+        } else if hovered {
+            4.5
+        } else {
+            3.0
+        };
+        let thumb = Rect::from_min_size(
+            Pos2::new(viewport.right() - 3.0 - thumb_w, thumb_y),
+            Vec2::new(thumb_w, thumb_h),
+        );
+        let alpha = if active {
+            112
+        } else if hovered {
+            72
+        } else {
+            36
+        };
+        p.rect_filled(
+            thumb,
+            CornerRadius::same(3),
+            theme::rgba(235, 244, 240, alpha),
+        );
     }
 
     // 页脚：单栏折叠布局随内容流排布，宽屏三栏贴底

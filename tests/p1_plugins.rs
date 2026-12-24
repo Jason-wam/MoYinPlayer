@@ -4,7 +4,8 @@ use std::sync::Mutex;
 
 use eframe::egui::epaint::ClippedShape;
 use eframe::egui::{
-    Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2,
+    Context, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
+    RawInput, Rect, Shape, TouchPhase, Vec2,
 };
 
 use moban_player::assets::Assets;
@@ -50,7 +51,10 @@ fn plugin_registry_defaults_toggle_switch_and_library_switching() {
 
     let cfg = plugin::config();
     assert_eq!(cfg.active, SourceId::Local);
-    assert_eq!(cfg.enabled, [true, true, true, true, true, true, true, true]);
+    assert_eq!(
+        cfg.enabled,
+        [true, true, true, true, true, true, true, true, true]
+    );
     assert_eq!(film::library().len(), 8);
     assert_eq!(library::total_count(), 24);
     let overlay = library::LibraryOverlay::default();
@@ -382,7 +386,7 @@ fn rail_plugin_sources_and_plugin_panel_interactions() {
     assert!(has_text(&texts, "片库插件"));
     assert!(has_text(
         &texts,
-        "SOURCE PLUGINS · 8 个内置来源 · 8 个已启用"
+        "SOURCE PLUGINS · 9 个内置来源 · 9 个已启用"
     ));
     assert!(has_text(&texts, "本地片库"));
     assert!(has_text(&texts, "Jellyfin"));
@@ -451,7 +455,7 @@ fn rail_plugin_sources_and_plugin_panel_interactions() {
     assert!(has_text(&texts, "已停用 · 可在需要时启用"));
     assert!(has_text(
         &texts,
-        "SOURCE PLUGINS · 8 个内置来源 · 7 个已启用"
+        "SOURCE PLUGINS · 9 个内置来源 · 8 个已启用"
     ));
 
     // 本地片库不可停用：面板里本地卡片没有开关
@@ -669,4 +673,53 @@ fn local_plugin_dialog_manages_multiple_directories() {
         cfg.local_dirs,
         vec!["/tmp/library-a".to_owned(), "/tmp/library-b".to_owned()]
     );
+}
+
+#[test]
+fn plugin_panel_scrolls_when_window_is_too_short_for_all_cards() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = reset_world();
+    assert!(plugin::set_active(SourceId::AppleCms));
+
+    let mut h = Harness::with_size(1440.0, 760.0);
+    h.state.apply(PlaybackAction::OpenPluginPanel, 10.0);
+    let l = plugins::layout_with_start(h.screen(), h.state.plugin_list_start);
+    assert!(l.scrollable, "760 高度下 9 张卡片需要按行滚动");
+    assert_eq!(l.visible_rows, 8);
+    assert_eq!(l.visible_start, 1, "打开面板时应自动定位到当前来源");
+    assert!(
+        l.cards[8].width() > 0.0,
+        "当前苹果 CMS 应位于可见范围内"
+    );
+    assert!(l.cards[0].width() <= 0.0, "首行应随滚动移出可视区域");
+    for card in l.cards.iter().filter(|card| card.width() > 0.0) {
+        assert!(
+            card.top() >= l.list_area.top() - 0.5 && card.bottom() <= l.list_area.bottom() + 0.5,
+            "卡片 {card:?} 不应越过底栏分隔线 {:?}",
+            l.list_area
+        );
+    }
+
+    // 指针位于列表区域时向上滚轮，回到首行展示本地片库。
+    let pointer = l.list_area.center();
+    h.run(vec![Event::PointerMoved(pointer)], DT);
+    h.frame();
+    h.run(
+        vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, 120.0),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        }],
+        DT,
+    );
+    h.frame();
+    assert_eq!(h.state.plugin_list_start, 0);
+    let l = plugins::layout_with_start(h.screen(), h.state.plugin_list_start);
+    assert!(l.cards[0].width() > 0.0);
+    assert!(l.cards[8].width() <= 0.0);
+    for card in l.cards.iter().filter(|card| card.width() > 0.0) {
+        assert!(card.bottom() <= l.list_area.bottom() + 0.5);
+    }
 }

@@ -221,6 +221,8 @@ pub struct Assets {
     poster_sources: RefCell<Vec<PosterSource>>,
     /// 已经确认磁盘上不存在的海报，避免每帧重复 stat。
     poster_missing: RefCell<HashSet<String>>,
+    /// 已绘制但磁盘上没有远程封面的影片 ID，由应用层取走并按需联网补图。
+    cover_requests: RefCell<HashSet<String>>,
     /// 已排队或正在后台解码的图片键。
     pending: RefCell<HashSet<String>>,
     /// 解码失败的内嵌图片，避免每帧重试。
@@ -293,6 +295,7 @@ impl Assets {
             dynamic_films: RefCell::new(HashMap::new()),
             poster_sources: RefCell::new(Vec::new()),
             poster_missing: RefCell::new(HashSet::new()),
+            cover_requests: RefCell::new(HashSet::new()),
             pending: RefCell::new(HashSet::new()),
             film_failed: RefCell::new(HashSet::new()),
             generation: Cell::new(1),
@@ -502,8 +505,24 @@ impl Assets {
         if film.img != PLACEHOLDER_NAME && !film.img.is_empty() {
             return self.film(film.img);
         }
-        let _ = self.request_poster(film.id);
+        let loading = self.request_poster(film.id);
+        if !loading
+            && ["bili-", "douyin-", "maccms-", "jellyfin-", "emby-"]
+                .iter()
+                .any(|prefix| film.id.starts_with(prefix))
+        {
+            self.cover_requests.borrow_mut().insert(film.id.to_owned());
+        }
         self.placeholder()
+    }
+
+    /// 取走本帧绘制期间发现「本地无缓存封面」的远程影片 ID（去重），供应用层按需联网补图。
+    pub fn take_cover_requests(&self) -> Vec<String> {
+        let mut requests = self.cover_requests.borrow_mut();
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut *requests).into_iter().collect()
     }
 
     fn touch_dynamic(&self, film_id: &str) -> Option<TextureId> {
@@ -802,6 +821,11 @@ mod tests {
         assert_eq!(assets.film_for(&missing), placeholder);
         assert!(assets.poster_missing.borrow().contains("bili-BVMISSING"));
         assert!(assets.pending.borrow().is_empty());
+        assert_eq!(
+            assets.take_cover_requests(),
+            vec!["bili-BVMISSING".to_owned()]
+        );
+        assert!(assets.take_cover_requests().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

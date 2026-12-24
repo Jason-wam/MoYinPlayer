@@ -1,6 +1,6 @@
 //! 墨映 MOYIN 桌面入口：原生窗口配置、首屏渲染与媒体引擎接线。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -26,8 +26,10 @@ use crate::media::hongguo::{
 };
 use crate::media::jellyfin::{
     self as jellyfin_media, FetchRequest, FetchedChildren, JellyfinAuthMode, JellyfinClient,
-    JellyfinError, LazyConnectOutcome, ServerKind, DEFAULT_TIMEOUT as JELLYFIN_TIMEOUT,
+    JellyfinError, LazyConnectOutcome, PlaybackReport, ServerKind,
+    DEFAULT_TIMEOUT as JELLYFIN_TIMEOUT,
 };
+use crate::media::maccms::{MacCmsError, MacCmsPage};
 use crate::media::scan::{self, ScanOutcome, ScanRoot};
 use crate::media::smb as smb_media;
 use crate::media::source::{self as media_source, MediaSource};
@@ -155,6 +157,25 @@ enum BrowseTarget {
     Queue,
 }
 
+/// 可视区缺失封面的懒加载来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverSource {
+    Bilibili,
+    Douyin,
+    AppleCms,
+    Jellyfin,
+    Emby,
+}
+
+#[derive(Clone, Debug)]
+struct PendingCover {
+    source: CoverSource,
+    film_id: String,
+    url: String,
+    referer: String,
+    token: String,
+}
+
 struct BilibiliBrowseJob {
     generation: u64,
     request: BiliFeedRequest,
@@ -204,6 +225,43 @@ struct BilibiliReportRequest {
 struct BilibiliReportJob {
     join: Option<JoinHandle<()>>,
     rx: Receiver<Result<(), BilibiliError>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JellyfinReportEvent {
+    Start,
+    Progress {
+        paused: bool,
+        event_name: &'static str,
+    },
+    Stopped,
+}
+
+/// Jellyfin / Emby 播放进度上报请求（按顺序排队，避免切换影片时丢失 Stop）。
+#[derive(Clone, Debug)]
+struct JellyfinReportRequest {
+    target: jellyfin::PlaybackTarget,
+    session_id: String,
+    position_secs: u64,
+    event: JellyfinReportEvent,
+}
+
+struct JellyfinReportJob {
+    kind: ServerKind,
+    join: Option<JoinHandle<()>>,
+    rx: Receiver<(ServerKind, Result<(), JellyfinError>)>,
+}
+
+#[derive(Default)]
+struct JellyfinProgressTracker {
+    film_id: Option<String>,
+    position: f64,
+    duration: f64,
+    playing: bool,
+    started: bool,
+    session_id: String,
+    last_report_at: Option<Instant>,
+    last_reported_secs: f64,
 }
 
 type DouyinVerifyOutcome = (u64, String, Result<DouyinAccount, DouyinError>);
@@ -259,6 +317,16 @@ struct HongguoBrowseJob {
     request: HongguoFeedRequest,
     join: Option<JoinHandle<()>>,
     rx: Receiver<HongguoBrowseOutcome>,
+}
+
+type MacCmsBrowseOutcome = (u64, Result<MacCmsPage, MacCmsError>);
+
+/// 苹果 CMS 接口列表 / 搜索分页拉取任务（含该页封面）。
+struct MacCmsBrowseJob {
+    generation: u64,
+    request: crate::model::maccms::MacCmsFeedRequest,
+    join: Option<JoinHandle<()>>,
+    rx: Receiver<MacCmsBrowseOutcome>,
 }
 
 type HongguoEpisodesResult = (Vec<HongguoEpisode>, Vec<DownloadedHongguoCover>);
@@ -318,6 +386,14 @@ struct StartupJellyfinConnect {
     secret: String,
 }
 
+fn new_jellyfin_session_id(film_id: &str) -> String {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("moyin-{stamp}-{film_id}")
+}
+
 /// 媒体服务器协议类型对应的片库来源。
 fn source_for_kind(kind: ServerKind) -> SourceId {
     match kind {
@@ -353,6 +429,9 @@ fn media_source_for(film: &film::Film) -> MediaSource {
     match film::active_source() {
         SourceId::Jellyfin => jellyfin::source_with_auth(film.path),
         SourceId::Emby => jellyfin::source_with_auth_for(ServerKind::Emby, film.path),
+        SourceId::AppleCms => {
+            MediaSource::parse(film.path).with_user_agent(crate::media::maccms::STREAM_USER_AGENT)
+        }
         _ => MediaSource::parse(film.path),
     }
 }
@@ -450,6 +529,9 @@ pub struct ShutterApp {
     jellyfin_frame_generation: u64,
     jellyfin_frame_attempted: HashSet<String>,
     jellyfin_failed_folders: HashSet<String>,
+    jellyfin_report_job: Option<JellyfinReportJob>,
+    jellyfin_reports: VecDeque<JellyfinReportRequest>,
+    jellyfin_tracker: JellyfinProgressTracker,
     startup_jellyfin: Option<StartupJellyfinConnect>,
     activate_after_connect: Option<ServerKind>,
     bilibili_prefs: BilibiliPrefs,
@@ -465,7 +547,9 @@ pub struct ShutterApp {
     activate_bilibili_after_connect: bool,
     bilibili_browse_job: Option<BilibiliBrowseJob>,
     bilibili_browse_generation: u64,
-    collection_cover_job: Option<Receiver<Vec<String>>>,
+    lazy_cover_pending: VecDeque<PendingCover>,
+    lazy_cover_attempted: HashSet<String>,
+    lazy_cover_job: Option<Receiver<Vec<String>>>,
     bilibili_play_job: Option<BilibiliPlayJob>,
     bilibili_play_generation: u64,
     danmaku_job: Option<DanmakuJob>,
@@ -489,7 +573,6 @@ pub struct ShutterApp {
     douyin_play_generation: u64,
     douyin_collection_job: Option<DouyinCollectionJob>,
     douyin_collection_generation: u64,
-    douyin_collection_cover_job: Option<Receiver<Vec<String>>>,
     douyin_report_job: Option<DouyinReportJob>,
     douyin_pending_report: Option<DouyinReportRequest>,
     douyin_tracker: BilibiliProgressTracker,
@@ -502,6 +585,9 @@ pub struct ShutterApp {
     hongguo_play_job: Option<HongguoPlayJob>,
     hongguo_play_generation: u64,
     hongguo_auto_opened: bool,
+    maccms_browse_job: Option<MacCmsBrowseJob>,
+    maccms_browse_generation: u64,
+    maccms_auto_opened: bool,
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -549,6 +635,11 @@ impl ShutterApp {
             hongguo_model::poster_dir(&config_root),
             hongguo_model::poster_file_name,
         );
+        assets.register_poster_source(
+            "maccms-",
+            crate::model::maccms::poster_dir(&config_root),
+            crate::model::maccms::poster_file_name,
+        );
 
         // 媒体服务器（Jellyfin / Emby）：先恢复凭据与片库缓存，再构建播放状态，保证缓存的真实片库直接生效。
         // 使用 lazy 启动恢复：不读取、不解码缓存海报，界面绘制到某部影片时再后台加载。
@@ -588,6 +679,7 @@ impl ShutterApp {
             film::install_source_library(SourceId::Bilibili, startup_bilibili.films.clone());
         }
         film::install_source_library(SourceId::Hongguo, Vec::new());
+        film::install_source_library(SourceId::AppleCms, Vec::new());
         let startup_douyin = douyin_model::prepare_startup(&config_root, &loaded.config.douyin);
         let douyin_warning = startup_douyin.warning.clone();
         let startup_warning = startup_libs
@@ -626,6 +718,7 @@ impl ShutterApp {
         let pending_autoplay = std::env::var("SHUTTER_AUTOPLAY").ok().as_deref() == Some("1");
         let credential_slots = loaded.config.credential_slots.clone();
         smb_model::set_prefs(loaded.config.smb.clone());
+        crate::model::maccms::set_prefs(loaded.config.maccms.clone());
         let smb_prefs = loaded.config.smb.clone();
         let jellyfin_prefs = loaded.config.jellyfin.clone();
         let emby_prefs = loaded.config.emby.clone();
@@ -673,6 +766,9 @@ impl ShutterApp {
             jellyfin_frame_generation: 0,
             jellyfin_frame_attempted: HashSet::new(),
             jellyfin_failed_folders: HashSet::new(),
+            jellyfin_report_job: None,
+            jellyfin_reports: VecDeque::new(),
+            jellyfin_tracker: JellyfinProgressTracker::default(),
             startup_jellyfin,
             activate_after_connect: None,
             bilibili_prefs,
@@ -688,7 +784,9 @@ impl ShutterApp {
             activate_bilibili_after_connect: false,
             bilibili_browse_job: None,
             bilibili_browse_generation: 0,
-            collection_cover_job: None,
+            lazy_cover_pending: VecDeque::new(),
+            lazy_cover_attempted: HashSet::new(),
+            lazy_cover_job: None,
             bilibili_play_job: None,
             bilibili_play_generation: 0,
             danmaku_job: None,
@@ -712,7 +810,6 @@ impl ShutterApp {
             douyin_play_generation: 0,
             douyin_collection_job: None,
             douyin_collection_generation: 0,
-            douyin_collection_cover_job: None,
             douyin_report_job: None,
             douyin_pending_report: None,
             douyin_tracker: BilibiliProgressTracker::default(),
@@ -725,6 +822,9 @@ impl ShutterApp {
             hongguo_play_job: None,
             hongguo_play_generation: 0,
             hongguo_auto_opened: false,
+            maccms_browse_job: None,
+            maccms_browse_generation: 0,
+            maccms_auto_opened: false,
         };
         app.sync_film_meta();
         if film::active_source() == SourceId::Smb && !app.smb_prefs.is_empty() {
@@ -839,6 +939,21 @@ impl ShutterApp {
             );
             ctx.request_repaint();
         }
+        if !self.maccms_auto_opened
+            && film::active_source() == SourceId::AppleCms
+            && !self.state.library.open
+            && !self.state.plugins_open
+        {
+            self.maccms_auto_opened = true;
+            self.state.apply(
+                PlaybackAction::OpenLibrary {
+                    category: LibraryCategory::All,
+                    title: "全部影片",
+                },
+                0.0,
+            );
+            ctx.request_repaint();
+        }
         if let Some(dirs) = self.startup_scan.take() {
             self.start_scan_paths(dirs, &ctx);
         }
@@ -863,6 +978,9 @@ impl ShutterApp {
         for action in actions {
             self.on_action(&action, &ctx);
         }
+        self.show_pip_window(&ctx);
+        self.track_jellyfin_progress();
+        self.poll_jellyfin_report(&ctx);
         self.poll_jellyfin_children(&ctx);
         self.poll_jellyfin_frames(&ctx);
         self.ensure_jellyfin_folder_loaded(&ctx);
@@ -873,8 +991,7 @@ impl ShutterApp {
         self.drive_bilibili(&ctx);
         self.poll_bilibili_browse(&ctx);
         self.poll_bilibili_play(&ctx);
-        self.poll_collection_covers(&ctx);
-        self.poll_douyin_collection_covers(&ctx);
+        self.poll_lazy_covers(&ctx);
         self.poll_danmaku(&ctx);
         self.drive_danmaku(&ctx);
         self.poll_bilibili_report(&ctx);
@@ -892,8 +1009,12 @@ impl ShutterApp {
         self.poll_hongguo_play(&ctx);
         self.drive_hongguo_browse(&ctx);
         self.drive_hongguo_episodes(&ctx);
+        self.poll_maccms_browse(&ctx);
+        self.drive_maccms_browse(&ctx);
         self.assets.poll(&ctx);
         self.sync_subtitle_text();
+        self.collect_lazy_cover_requests();
+        self.drive_lazy_covers(&ctx);
 
         let bilibili_busy = self.bilibili_qr_job.is_some()
             || self.bilibili_poll_job.is_some()
@@ -921,19 +1042,28 @@ impl ShutterApp {
         let hongguo_busy = self.hongguo_browse_job.is_some()
             || self.hongguo_episodes_job.is_some()
             || self.hongguo_play_job.is_some();
+        let maccms_busy = self.maccms_browse_job.is_some();
         let playing_video = self.engine.as_ref().is_some_and(|_| self.state.playing);
         if playing_video || self.state.video_loading {
             // 播放中按显示器刷新率持续重绘，避免 16ms 定时器错过 vsync 后降到 ~30fps 导致弹幕卡顿。
             ctx.request_repaint();
+        } else if self.state.pip {
+            // 画中画打开时即使暂停也低频重绘，用于悬浮控制条自动隐藏与画面刷新。
+            ctx.request_repaint_after(Duration::from_millis(50));
         } else if self.scanning
             || self.smb_job.is_some()
             || self.smb_dir_job.is_some()
             || self.jellyfin_job.is_some()
             || self.jellyfin_children_job.is_some()
             || self.jellyfin_frame_job.is_some()
+            || self.jellyfin_report_job.is_some()
+            || !self.jellyfin_reports.is_empty()
             || bilibili_busy
             || douyin_busy
             || hongguo_busy
+            || maccms_busy
+            || self.lazy_cover_job.is_some()
+            || !self.lazy_cover_pending.is_empty()
         {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1078,6 +1208,7 @@ impl ShutterApp {
             SourceId::Douyin | SourceId::DouyinJingxuan => {
                 douyin_model::collection_for_film_id(film.id)
             }
+            SourceId::AppleCms => crate::model::maccms::collection_for_film_id(film.id),
             _ => None,
         };
         let meta = scan::meta_for(film.id);
@@ -1250,6 +1381,118 @@ impl ShutterApp {
         } else {
             self.state.subtitle_text = None;
         }
+    }
+
+    // ── 苹果 CMS：接口列表 / 搜索分页与封面缓存 ─────────────────────────
+
+    fn abandon_maccms_browse_job(&mut self) {
+        self.maccms_browse_generation = self.maccms_browse_generation.wrapping_add(1);
+        self.maccms_browse_job = None;
+        self.state.library.maccms.cancel_loading();
+    }
+
+    fn drive_maccms_browse(&mut self, ctx: &Context) {
+        if film::active_source() != SourceId::AppleCms
+            || !self.state.library.maccms_mode()
+            || !self.state.library.open
+        {
+            return;
+        }
+        if self.maccms_browse_job.is_some() {
+            return;
+        }
+        let query = self.state.library.query.trim().to_owned();
+        let submitted = self.state.library.search_submitted;
+        let Some(request) = self.state.library.maccms.next_request(&query, submitted) else {
+            return;
+        };
+        let generation = self.maccms_browse_generation.wrapping_add(1);
+        self.maccms_browse_generation = generation;
+        let (tx, rx) = mpsc::channel();
+        let ctx_for_thread = ctx.clone();
+        let request_for_thread = request.clone();
+        let join = std::thread::Builder::new()
+            .name("moyin-maccms-browse".to_owned())
+            .spawn(move || {
+                let candidates =
+                    crate::model::maccms::apis_for_targets(&request_for_thread.targets);
+                let result = crate::model::maccms::fetch_feed(
+                    &crate::media::maccms::MacCmsClient::new(),
+                    &request_for_thread,
+                    &candidates,
+                );
+                let _ = tx.send((generation, result));
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        if let Some(join) = join {
+            self.maccms_browse_job = Some(MacCmsBrowseJob {
+                generation,
+                request,
+                join: Some(join),
+                rx,
+            });
+            ctx.request_repaint();
+        } else {
+            self.state
+                .library
+                .maccms
+                .fail(&request, "无法启动苹果 CMS 加载线程".to_owned());
+        }
+    }
+
+    fn poll_maccms_browse(&mut self, ctx: &Context) {
+        let received = match self.maccms_browse_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(message) => Some(message),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some((
+                    job.generation,
+                    Err(MacCmsError::Network(
+                        "苹果 CMS 加载任务意外中断，请重试".to_owned(),
+                    )),
+                )),
+            },
+            None => return,
+        };
+        let Some((generation, result)) = received else {
+            return;
+        };
+        let Some(job) = self.maccms_browse_job.take() else {
+            return;
+        };
+        if let Some(join) = job.join {
+            let _ = join.join();
+        }
+        if generation != self.maccms_browse_generation || job.generation != generation {
+            ctx.request_repaint();
+            return;
+        }
+        match result {
+            Ok(page) => {
+                let apis = crate::model::maccms::apis_for_targets(&job.request.targets);
+                crate::model::maccms::register_cover_urls(&page, &apis);
+                let config_root = self.config_root();
+                let mut poster_ids = Vec::new();
+                for cover in &page.posters {
+                    if crate::model::maccms::write_poster_bytes(&config_root, cover).is_ok() {
+                        poster_ids.push(cover.film_id.clone());
+                    }
+                }
+                if !poster_ids.is_empty() {
+                    self.assets.invalidate_many(&poster_ids);
+                }
+                let first_page = job.request.page <= 1;
+                if self.state.library.maccms.commit_page(&job.request, &page) && first_page {
+                    self.state.library.selected = 0;
+                    self.state.library.scroll = 0.0;
+                }
+            }
+            Err(err) => {
+                self.state.library.maccms.fail(&job.request, err.message());
+            }
+        }
+        ctx.request_repaint();
     }
 
     // ── 红果短剧：推荐 / 搜索分页、分集目录与播放解析 ─────────────────────
@@ -1752,6 +1995,7 @@ impl ShutterApp {
         let Ok((_cookie, fetch)) = result else {
             return;
         };
+        bilibili_model::register_cover_urls(&fetch.videos);
         let config_root = self.config_root();
         let mut poster_ids = Vec::new();
         for cover in &fetch.posters {
@@ -1979,6 +2223,7 @@ impl ShutterApp {
         match target {
             BrowseTarget::Overlay => match result {
                 Ok(page) => {
+                    bilibili_model::register_cover_urls(&page.videos);
                     let config_root = self.config_root();
                     let mut poster_ids = Vec::new();
                     for cover in &page.posters {
@@ -2004,6 +2249,7 @@ impl ShutterApp {
             },
             BrowseTarget::Queue => match result {
                 Ok(page) => {
+                    bilibili_model::register_cover_urls(&page.videos);
                     let config_root = self.config_root();
                     let mut poster_ids = Vec::new();
                     for cover in &page.posters {
@@ -2090,8 +2336,8 @@ impl ShutterApp {
         self.begin_video_loading();
     }
 
-    fn poll_collection_covers(&mut self, ctx: &Context) {
-        let received = match self.collection_cover_job.as_ref() {
+    fn poll_lazy_covers(&mut self, ctx: &Context) {
+        let received = match self.lazy_cover_job.as_ref() {
             Some(rx) => match rx.try_recv() {
                 Ok(ids) => Some(Some(ids)),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -2102,32 +2348,189 @@ impl ShutterApp {
         let Some(ids) = received else {
             return;
         };
-        self.collection_cover_job = None;
+        self.lazy_cover_job = None;
         if let Some(ids) = ids {
             if !ids.is_empty() {
                 self.assets.invalidate_many(&ids);
                 ctx.request_repaint();
             }
         }
+        self.collect_lazy_cover_requests();
+        self.drive_lazy_covers(ctx);
     }
 
-    fn poll_douyin_collection_covers(&mut self, ctx: &Context) {
-        let received = match self.douyin_collection_cover_job.as_ref() {
-            Some(rx) => match rx.try_recv() {
-                Ok(ids) => Some(Some(ids)),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(None),
-            },
-            None => return,
-        };
-        let Some(ids) = received else {
+    /// 取走本帧绘制时发现缺失封面的影片，查表得到远程地址后加入懒加载队列。
+    fn collect_lazy_cover_requests(&mut self) {
+        for film_id in self.assets.take_cover_requests() {
+            if !self.lazy_cover_attempted.insert(film_id.clone()) {
+                continue;
+            }
+            if let Some(url) = bilibili_model::cover_url_for_film_id(&film_id) {
+                if !url.trim().is_empty() {
+                    self.lazy_cover_pending.push_back(PendingCover {
+                        source: CoverSource::Bilibili,
+                        film_id,
+                        url,
+                        referer: String::new(),
+                        token: String::new(),
+                    });
+                    continue;
+                }
+            }
+            if let Some(url) = douyin_model::cover_url_for_film_id(&film_id) {
+                if !url.trim().is_empty() {
+                    self.lazy_cover_pending.push_back(PendingCover {
+                        source: CoverSource::Douyin,
+                        film_id,
+                        url,
+                        referer: String::new(),
+                        token: String::new(),
+                    });
+                    continue;
+                }
+            }
+            if let Some((url, referer)) = crate::model::maccms::cover_source_for_film_id(&film_id) {
+                if !url.trim().is_empty() {
+                    self.lazy_cover_pending.push_back(PendingCover {
+                        source: CoverSource::AppleCms,
+                        film_id,
+                        url,
+                        referer,
+                        token: String::new(),
+                    });
+                    continue;
+                }
+            }
+            if let Some((kind, url)) = jellyfin::poster_url_for_film_id(&film_id) {
+                let Some(token) = jellyfin::token_for(kind) else {
+                    continue;
+                };
+                let server = jellyfin::prefs_for(kind).server_url;
+                if server.trim().is_empty() || url.trim().is_empty() {
+                    continue;
+                }
+                let source = match kind {
+                    ServerKind::Jellyfin => CoverSource::Jellyfin,
+                    ServerKind::Emby => CoverSource::Emby,
+                };
+                self.lazy_cover_pending.push_back(PendingCover {
+                    source,
+                    film_id,
+                    url,
+                    referer: String::new(),
+                    token,
+                });
+            }
+        }
+    }
+
+    /// 空闲时启动一小批封面下载（最多 12 张）；完成后写缓存并刷新对应纹理。
+    fn drive_lazy_covers(&mut self, ctx: &Context) {
+        if self.lazy_cover_job.is_some() {
             return;
-        };
-        self.douyin_collection_cover_job = None;
-        if let Some(ids) = ids {
-            if !ids.is_empty() {
-                self.assets.invalidate_many(&ids);
-                ctx.request_repaint();
+        }
+        const BATCH: usize = 12;
+        let mut batch = Vec::with_capacity(BATCH);
+        while batch.len() < BATCH {
+            let Some(task) = self.lazy_cover_pending.pop_front() else {
+                break;
+            };
+            batch.push(task);
+        }
+        if batch.is_empty() {
+            return;
+        }
+        let config_root = self.config_root();
+        let (tx, rx) = mpsc::channel();
+        let ctx_for_thread = ctx.clone();
+        let worker_batch = batch.clone();
+        let join = std::thread::Builder::new()
+            .name("moyin-lazy-covers".to_owned())
+            .spawn(move || {
+                let mut ids = Vec::new();
+                let bili_jobs: Vec<(String, String)> = worker_batch
+                    .iter()
+                    .filter(|task| task.source == CoverSource::Bilibili)
+                    .map(|task| (task.film_id.clone(), task.url.clone()))
+                    .collect();
+                if !bili_jobs.is_empty() {
+                    if let Ok(client) = BilibiliClient::new() {
+                        for cover in client.fetch_posters_by_jobs(&bili_jobs) {
+                            if bilibili_model::write_poster_bytes(&config_root, &cover).is_ok() {
+                                ids.push(cover.film_id);
+                            }
+                        }
+                    }
+                }
+                let douyin_jobs: Vec<(String, String)> = worker_batch
+                    .iter()
+                    .filter(|task| task.source == CoverSource::Douyin)
+                    .map(|task| (task.film_id.clone(), task.url.clone()))
+                    .collect();
+                if !douyin_jobs.is_empty() {
+                    if let Ok(client) = DouyinClient::new() {
+                        for cover in client.fetch_posters_by_jobs(&douyin_jobs) {
+                            if douyin_model::write_poster_bytes(&config_root, &cover).is_ok() {
+                                ids.push(cover.film_id);
+                            }
+                        }
+                    }
+                }
+                let mut maccms_groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+                for task in worker_batch
+                    .iter()
+                    .filter(|task| task.source == CoverSource::AppleCms)
+                {
+                    maccms_groups
+                        .entry(task.referer.clone())
+                        .or_default()
+                        .push((task.film_id.clone(), task.url.clone()));
+                }
+                if !maccms_groups.is_empty() {
+                    let client = crate::media::maccms::MacCmsClient::new();
+                    for (referer, jobs) in maccms_groups {
+                        for cover in client.fetch_posters_by_jobs(&jobs, &referer) {
+                            if crate::model::maccms::write_poster_bytes(&config_root, &cover)
+                                .is_ok()
+                            {
+                                ids.push(cover.film_id);
+                            }
+                        }
+                    }
+                }
+                for (source, kind) in [
+                    (CoverSource::Jellyfin, ServerKind::Jellyfin),
+                    (CoverSource::Emby, ServerKind::Emby),
+                ] {
+                    let mut by_token: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+                    for task in worker_batch.iter().filter(|task| task.source == source) {
+                        by_token
+                            .entry(task.token.clone())
+                            .or_default()
+                            .push((task.film_id.clone(), task.url.clone()));
+                    }
+                    if by_token.is_empty() {
+                        continue;
+                    }
+                    let server = jellyfin::prefs_for(kind).server_url;
+                    let Ok(client) = JellyfinClient::with_kind(&server, kind, JELLYFIN_TIMEOUT)
+                    else {
+                        continue;
+                    };
+                    for (token, jobs) in by_token {
+                        let covers = client.fetch_posters_by_jobs(&token, &jobs);
+                        ids.extend(jellyfin::write_posters_lazy(&config_root, &covers));
+                    }
+                }
+                let _ = tx.send(ids);
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        if let Some(_join) = join {
+            self.lazy_cover_job = Some(rx);
+        } else {
+            for task in batch.into_iter().rev() {
+                self.lazy_cover_pending.push_front(task);
             }
         }
     }
@@ -2179,34 +2582,7 @@ impl ShutterApp {
                     &resolved.collection,
                 );
                 self.state.collection = bilibili_model::collection_for_bvid(&bvid);
-                if resolved.collection.len() >= 2 {
-                    let config_root = self.config_root();
-                    let missing = resolved.collection.iter().take(24).any(|video| {
-                        !bilibili_model::has_poster(&config_root, &format!("bili-{}", video.bvid))
-                    });
-                    if missing {
-                        let (tx, rx) = mpsc::channel();
-                        let ctx_for_thread = ctx.clone();
-                        let videos = resolved.collection.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("moyin-bili-collection-posters".to_owned())
-                            .spawn(move || {
-                                let mut ids = Vec::new();
-                                if let Ok(client) = BilibiliClient::new() {
-                                    for cover in client.fetch_posters_for(&videos) {
-                                        if bilibili_model::write_poster_bytes(&config_root, &cover)
-                                            .is_ok()
-                                        {
-                                            ids.push(cover.film_id);
-                                        }
-                                    }
-                                }
-                                let _ = tx.send(ids);
-                                ctx_for_thread.request_repaint();
-                            });
-                        self.collection_cover_job = Some(rx);
-                    }
-                }
+                // 合集封面不再一次性下载前 24 张：记住每集封面地址，进入可视区时按需懒加载。
                 if self.state.playing {
                     let sources = resolved.play.stream_sources();
                     if let Some((primary, fallbacks)) = sources.split_first() {
@@ -2546,6 +2922,7 @@ impl ShutterApp {
         match target {
             BrowseTarget::Overlay => match result {
                 Ok(page) => {
+                    douyin_model::register_cover_urls(&page.videos);
                     for video in &page.videos {
                         douyin_model::remember_author_id(&video.aweme_id, &video.author_id);
                         douyin_model::store_play_urls(
@@ -2579,6 +2956,7 @@ impl ShutterApp {
             },
             BrowseTarget::Queue => match result {
                 Ok(page) => {
+                    douyin_model::register_cover_urls(&page.videos);
                     for video in &page.videos {
                         douyin_model::remember_author_id(&video.aweme_id, &video.author_id);
                         douyin_model::store_play_urls(
@@ -2674,37 +3052,6 @@ impl ShutterApp {
         self.begin_video_loading();
     }
 
-    fn spawn_douyin_collection_covers(&mut self, ctx: &Context, videos: &[RemoteDouyinVideo]) {
-        if videos.len() < 2 || self.douyin_collection_cover_job.is_some() {
-            return;
-        }
-        let config_root = self.config_root();
-        let missing = videos.iter().take(24).any(|video| {
-            !douyin_model::has_poster(&config_root, &format!("douyin-{}", video.aweme_id))
-        });
-        if !missing {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        let ctx_for_thread = ctx.clone();
-        let videos = videos.to_vec();
-        let _ = std::thread::Builder::new()
-            .name("moyin-douyin-collection-posters".to_owned())
-            .spawn(move || {
-                let mut ids = Vec::new();
-                if let Ok(client) = DouyinClient::new() {
-                    for cover in client.fetch_posters_for(&videos) {
-                        if douyin_model::write_poster_bytes(&config_root, &cover).is_ok() {
-                            ids.push(cover.film_id);
-                        }
-                    }
-                }
-                let _ = tx.send(ids);
-                ctx_for_thread.request_repaint();
-            });
-        self.douyin_collection_cover_job = Some(rx);
-    }
-
     fn start_douyin_collection_fetch(
         &mut self,
         ctx: &Context,
@@ -2787,7 +3134,6 @@ impl ShutterApp {
                     if let Some(id) = current_aweme.as_deref() {
                         self.state.collection = douyin_model::collection_for_aweme_id(id);
                     }
-                    self.spawn_douyin_collection_covers(ctx, &videos);
                 }
             }
         }
@@ -2841,7 +3187,6 @@ impl ShutterApp {
                     &resolved.collection,
                 );
                 self.state.collection = douyin_model::collection_for_aweme_id(&aweme_id);
-                self.spawn_douyin_collection_covers(ctx, &resolved.collection);
                 if let Some(mix_id) = resolved.mix_id.clone() {
                     self.start_douyin_collection_fetch(
                         ctx,
@@ -3309,6 +3654,311 @@ impl ShutterApp {
         ctx.request_repaint();
     }
 
+    fn current_jellyfin_film_id(&self) -> Option<String> {
+        if !self.real_mode() {
+            return None;
+        }
+        let prefix = match film::active_source() {
+            SourceId::Jellyfin => "jellyfin-",
+            SourceId::Emby => "emby-",
+            _ => return None,
+        };
+        let id = self.state.film().id;
+        id.starts_with(prefix).then(|| id.to_owned())
+    }
+
+    fn queue_jellyfin_report(
+        &mut self,
+        film_id: &str,
+        session_id: &str,
+        event: JellyfinReportEvent,
+        position: f64,
+    ) {
+        let Some(target) = jellyfin::playback_target(film_id) else {
+            return;
+        };
+        let position_secs = position.max(0.0).round() as u64;
+        if self.jellyfin_reports.len() >= 32 {
+            self.jellyfin_reports.pop_front();
+        }
+        self.jellyfin_reports.push_back(JellyfinReportRequest {
+            target,
+            session_id: session_id.to_owned(),
+            position_secs,
+            event,
+        });
+    }
+
+    fn pump_jellyfin_report(&mut self, ctx: &Context) {
+        if self.jellyfin_report_job.is_some() {
+            return;
+        }
+        let Some(request) = self.jellyfin_reports.pop_front() else {
+            return;
+        };
+        let kind = request.target.kind;
+        let (tx, rx) = mpsc::channel();
+        let ctx_for_thread = ctx.clone();
+        let join = std::thread::Builder::new()
+            .name("moyin-jellyfin-progress".to_owned())
+            .spawn(move || {
+                let result = JellyfinClient::with_kind(
+                    &request.target.server_url,
+                    request.target.kind,
+                    Duration::from_secs(4),
+                )
+                .and_then(|client| {
+                    let report = PlaybackReport {
+                        token: &request.target.token,
+                        user_id: &request.target.user_id,
+                        item_id: &request.target.item_id,
+                        session_id: &request.session_id,
+                        position_secs: request.position_secs,
+                    };
+                    match request.event {
+                        JellyfinReportEvent::Start => client.report_playback_start(&report),
+                        JellyfinReportEvent::Progress { paused, event_name } => {
+                            client.report_playback_progress(&report, paused, event_name)
+                        }
+                        JellyfinReportEvent::Stopped => client.report_playback_stopped(&report),
+                    }
+                });
+                let _ = tx.send((request.target.kind, result));
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        if let Some(join) = join {
+            self.jellyfin_report_job = Some(JellyfinReportJob {
+                kind,
+                join: Some(join),
+                rx,
+            });
+            ctx.request_repaint();
+        }
+    }
+
+    fn poll_jellyfin_report(&mut self, ctx: &Context) {
+        let job_kind = self.jellyfin_report_job.as_ref().map(|job| job.kind);
+        let received = match self.jellyfin_report_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => job_kind.map(|kind| {
+                    (
+                        kind,
+                        Err(JellyfinError::Network("进度同步任务意外中断".to_owned())),
+                    )
+                }),
+                Err(mpsc::TryRecvError::Empty) => None,
+            },
+            None => None,
+        };
+        if let Some((kind, result)) = received {
+            if let Some(job) = self.jellyfin_report_job.take() {
+                if let Some(join) = job.join {
+                    let _ = join.join();
+                }
+            }
+            if let Err(err) = result {
+                if err.is_auth() {
+                    jellyfin::mark_needs_auth_for(kind);
+                    self.jellyfin_reports.clear();
+                }
+            }
+        }
+        self.pump_jellyfin_report(ctx);
+    }
+
+    /// 跟踪 Jellyfin / Emby 播放进度：开始、暂停/恢复、每 10 秒心跳与退出/切换时停止上报。
+    fn track_jellyfin_progress(&mut self) {
+        let current_film = self.current_jellyfin_film_id();
+        let position = self.state.position;
+        let duration = self.state.film().duration as f64;
+        let engine_active = self.engine.is_some();
+        let playing_now = self.state.playing && engine_active;
+        let now = Instant::now();
+
+        if self.jellyfin_tracker.film_id != current_film {
+            let old_film = self.jellyfin_tracker.film_id.clone();
+            let old_started = self.jellyfin_tracker.started;
+            let old_session = self.jellyfin_tracker.session_id.clone();
+            let old_position = self.jellyfin_tracker.position;
+            if let Some(old) = old_film {
+                if old_started {
+                    self.queue_jellyfin_report(
+                        &old,
+                        &old_session,
+                        JellyfinReportEvent::Stopped,
+                        old_position,
+                    );
+                }
+            }
+            let mut tracker = JellyfinProgressTracker {
+                film_id: current_film.clone(),
+                position,
+                duration,
+                ..JellyfinProgressTracker::default()
+            };
+            if let Some(film_id) = current_film.as_deref() {
+                if playing_now {
+                    let session = new_jellyfin_session_id(film_id);
+                    tracker.session_id = session.clone();
+                    tracker.started = true;
+                    tracker.playing = true;
+                    tracker.last_report_at = Some(now);
+                    tracker.last_reported_secs = position;
+                    self.queue_jellyfin_report(
+                        film_id,
+                        &session,
+                        JellyfinReportEvent::Start,
+                        position,
+                    );
+                }
+            }
+            self.jellyfin_tracker = tracker;
+            return;
+        }
+
+        let Some(film_id) = current_film else {
+            return;
+        };
+        if !self.jellyfin_tracker.started {
+            if playing_now {
+                let session = new_jellyfin_session_id(&film_id);
+                self.jellyfin_tracker.session_id = session.clone();
+                self.jellyfin_tracker.started = true;
+                self.jellyfin_tracker.playing = true;
+                self.jellyfin_tracker.last_report_at = Some(now);
+                self.jellyfin_tracker.last_reported_secs = position;
+                self.queue_jellyfin_report(
+                    &film_id,
+                    &session,
+                    JellyfinReportEvent::Start,
+                    position,
+                );
+            }
+            self.jellyfin_tracker.position = position;
+            self.jellyfin_tracker.duration = duration;
+            return;
+        }
+
+        let was_playing = self.jellyfin_tracker.playing;
+        let delta = (position - self.jellyfin_tracker.last_reported_secs).abs();
+        let finished = self.finished_notified && !self.state.playing;
+        let stopped = (was_playing && !engine_active) || (was_playing && finished);
+        let paused = was_playing && !self.state.playing && engine_active && !finished;
+        let resumed = !was_playing && playing_now;
+        let interval_due = playing_now
+            && (self
+                .jellyfin_tracker
+                .last_report_at
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10))
+                || delta >= 10.0);
+        let paused_seek = !playing_now && engine_active && delta >= 0.5;
+        let session = self.jellyfin_tracker.session_id.clone();
+
+        if stopped {
+            let stop_position = if finished {
+                position.max(duration)
+            } else {
+                position
+            };
+            self.queue_jellyfin_report(
+                &film_id,
+                &session,
+                JellyfinReportEvent::Stopped,
+                stop_position,
+            );
+            self.jellyfin_tracker.started = false;
+            self.jellyfin_tracker.playing = false;
+        } else if resumed {
+            self.queue_jellyfin_report(
+                &film_id,
+                &session,
+                JellyfinReportEvent::Progress {
+                    paused: false,
+                    event_name: "Unpause",
+                },
+                position,
+            );
+            self.jellyfin_tracker.playing = true;
+            self.jellyfin_tracker.last_report_at = Some(now);
+            self.jellyfin_tracker.last_reported_secs = position;
+        } else if paused {
+            self.queue_jellyfin_report(
+                &film_id,
+                &session,
+                JellyfinReportEvent::Progress {
+                    paused: true,
+                    event_name: "Pause",
+                },
+                position,
+            );
+            self.jellyfin_tracker.playing = false;
+            self.jellyfin_tracker.last_report_at = Some(now);
+            self.jellyfin_tracker.last_reported_secs = position;
+        } else if interval_due {
+            self.queue_jellyfin_report(
+                &film_id,
+                &session,
+                JellyfinReportEvent::Progress {
+                    paused: false,
+                    event_name: "TimeUpdate",
+                },
+                position,
+            );
+            self.jellyfin_tracker.last_report_at = Some(now);
+            self.jellyfin_tracker.last_reported_secs = position;
+        } else if paused_seek {
+            self.queue_jellyfin_report(
+                &film_id,
+                &session,
+                JellyfinReportEvent::Progress {
+                    paused: true,
+                    event_name: "TimeUpdate",
+                },
+                position,
+            );
+            self.jellyfin_tracker.last_report_at = Some(now);
+            self.jellyfin_tracker.last_reported_secs = position;
+        }
+        self.jellyfin_tracker.position = position;
+        self.jellyfin_tracker.duration = duration;
+    }
+
+    /// 退出应用时尽量同步发送一次停止上报；本地服务器通常可立即完成。
+    fn send_jellyfin_stop_blocking(&mut self) {
+        let film_id = self.jellyfin_tracker.film_id.take();
+        let started = self.jellyfin_tracker.started;
+        let session_id = std::mem::take(&mut self.jellyfin_tracker.session_id);
+        let position = self.jellyfin_tracker.position;
+        self.jellyfin_tracker = JellyfinProgressTracker::default();
+        self.jellyfin_reports.clear();
+        self.jellyfin_report_job = None;
+        if !started {
+            return;
+        }
+        let Some(film_id) = film_id else {
+            return;
+        };
+        let Some(target) = jellyfin::playback_target(&film_id) else {
+            return;
+        };
+        let position_secs = position.max(0.0).round() as u64;
+        let Ok(client) =
+            JellyfinClient::with_kind(&target.server_url, target.kind, Duration::from_millis(1200))
+        else {
+            return;
+        };
+        let report = PlaybackReport {
+            token: &target.token,
+            user_id: &target.user_id,
+            item_id: &target.item_id,
+            session_id: &session_id,
+            position_secs,
+        };
+        let _ = client.report_playback_stopped(&report);
+    }
+
     fn queue_bilibili_report(&mut self, bvid: &str, position: f64, duration: f64) {
         let Some(play) = bilibili_model::cached_play(bvid) else {
             return;
@@ -3654,6 +4304,7 @@ impl ShutterApp {
     ) {
         match result {
             Ok((cookie, fetch)) => {
+                bilibili_model::register_cover_urls(&fetch.videos);
                 let config_root = self.config_root();
                 let folder_count = fetch.folder_count;
                 let uname = fetch.nav.uname.clone();
@@ -5076,6 +5727,9 @@ impl ShutterApp {
             }
         }
         if snap.finished {
+            if self.jellyfin_tracker.film_id.as_deref() == Some(self.state.film().id) {
+                self.jellyfin_tracker.position = snap.duration;
+            }
             if !self.finished_notified {
                 self.finished_notified = true;
                 self.state.playing = false;
@@ -5137,6 +5791,32 @@ impl ShutterApp {
         }
     }
 
+    /// 渲染置顶的画中画迷你窗口；所有交互动作回灌到主播放器状态，保证两处画面/进度同步。
+    fn show_pip_window(&mut self, ctx: &Context) {
+        if !self.state.pip {
+            return;
+        }
+        let now = ctx.input(|input| input.time);
+        let title = format!("墨映 · 画中画 · {}", self.state.film().cn);
+        let builder = crate::ui::pip::viewport_builder(title).with_icon(app_icon_shared());
+        let mut pip_actions: Vec<PlaybackAction> = Vec::new();
+        {
+            let assets = &self.assets;
+            let state = &self.state;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("moyin-pip-window"),
+                builder,
+                |ui, _class| {
+                    crate::ui::pip::draw(ui, assets, state, &mut pip_actions);
+                },
+            );
+        }
+        for action in pip_actions {
+            self.state.apply(action.clone(), now);
+            self.on_action(&action, ctx);
+        }
+    }
+
     fn on_action(&mut self, action: &PlaybackAction, ctx: &Context) {
         match action {
             PlaybackAction::ToggleImmersive => {
@@ -5154,6 +5834,26 @@ impl ShutterApp {
                 if actual != want {
                     self.fullscreen_pending = Some((want, Instant::now()));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want));
+                }
+                ctx.request_repaint();
+            }
+            PlaybackAction::TogglePip | PlaybackAction::ClosePip => {
+                if self.state.pip {
+                    // 进入画中画时若主窗口是全屏，先退出全屏，避免两个全屏/置顶窗重叠。
+                    let actual = ctx
+                        .input(|input| input.viewport().fullscreen)
+                        .unwrap_or(false);
+                    if actual {
+                        self.fullscreen_pending = Some((false, Instant::now()));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
+                    // 画中画期间隐藏主窗口，只保留置顶小窗。
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                } else {
+                    // 关闭画中画后恢复主窗口并带回前台。
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 ctx.request_repaint();
             }
@@ -5181,6 +5881,7 @@ impl ShutterApp {
                         self.abandon_hongguo_browse_job();
                         self.abandon_hongguo_episodes_job();
                         self.abandon_hongguo_play_job();
+                        self.abandon_maccms_browse_job();
                         self.sync_after_source_change();
                     } else {
                         self.sync_film_meta();
@@ -5201,12 +5902,14 @@ impl ShutterApp {
                 self.abandon_douyin_browse_job();
                 self.douyin_search_due = None;
                 self.abandon_hongguo_browse_job();
+                self.abandon_maccms_browse_job();
             }
             PlaybackAction::CloseLibrary => {
                 self.abandon_bilibili_browse_job();
                 self.abandon_douyin_browse_job();
                 self.douyin_search_due = None;
                 self.abandon_hongguo_browse_job();
+                self.abandon_maccms_browse_job();
             }
             PlaybackAction::SetLibraryQuery(_) => {
                 if film::active_source() == SourceId::Bilibili {
@@ -5215,6 +5918,10 @@ impl ShutterApp {
                 }
                 if film::active_source() == SourceId::Hongguo {
                     self.abandon_hongguo_browse_job();
+                    ctx.request_repaint();
+                }
+                if film::active_source() == SourceId::AppleCms {
+                    self.abandon_maccms_browse_job();
                     ctx.request_repaint();
                 }
                 if matches!(
@@ -5234,6 +5941,7 @@ impl ShutterApp {
             PlaybackAction::SubmitLibrarySearch => {
                 self.abandon_bilibili_browse_job();
                 self.abandon_hongguo_browse_job();
+                self.abandon_maccms_browse_job();
                 ctx.request_repaint();
             }
             PlaybackAction::SetBiliTab(_)
@@ -5249,6 +5957,7 @@ impl ShutterApp {
                 self.abandon_douyin_browse_job();
                 self.douyin_search_due = None;
                 self.abandon_hongguo_browse_job();
+                self.abandon_maccms_browse_job();
                 ctx.request_repaint();
             }
             PlaybackAction::ShowNotice(Notice::ImportScan) => self.start_scan_dialog(ctx),
@@ -5290,7 +5999,23 @@ impl ShutterApp {
                 self.abandon_hongguo_browse_job();
                 self.abandon_hongguo_episodes_job();
                 self.abandon_hongguo_play_job();
+                self.abandon_maccms_browse_job();
                 self.sync_after_source_change();
+                if film::active_source() == SourceId::AppleCms {
+                    // 苹果 CMS 与红果短剧一致：切过来直接打开片库并关闭插件面板。
+                    self.maccms_auto_opened = true;
+                    if self.state.plugins_open {
+                        self.state.plugins_open = false;
+                        self.state.apply(PlaybackAction::ClosePluginPanel, 0.0);
+                    }
+                    self.state.apply(
+                        PlaybackAction::OpenLibrary {
+                            category: LibraryCategory::All,
+                            title: "全部影片",
+                        },
+                        0.0,
+                    );
+                }
                 if film::active_source() == SourceId::Hongguo {
                     // 红果短剧按需浏览：切过来直接打开片库并关闭插件面板。
                     self.hongguo_auto_opened = true;
@@ -5485,6 +6210,7 @@ impl ShutterApp {
     }
 
     pub fn shutdown(&mut self) {
+        self.send_jellyfin_stop_blocking();
         self.stop_engine();
         self.cancel_scan_job();
         self.cancel_smb_job();
@@ -5498,6 +6224,7 @@ impl ShutterApp {
 
 impl Drop for ShutterApp {
     fn drop(&mut self) {
+        self.send_jellyfin_stop_blocking();
         self.stop_engine();
         self.cancel_scan_job();
         self.cancel_smb_job();
@@ -5518,13 +6245,32 @@ impl eframe::App for ShutterApp {
     }
 }
 
+/// 与打包后的 AppIcon.icns 保持一致；eframe 默认会用内置 egui 图标覆盖 macOS Dock 图标。
+fn app_icon_shared() -> std::sync::Arc<egui::IconData> {
+    static ICON: std::sync::OnceLock<std::sync::Arc<egui::IconData>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(ICON.get_or_init(|| std::sync::Arc::new(app_icon())))
+}
+
+fn app_icon() -> egui::IconData {
+    let decoded = image::load_from_memory(include_bytes!("../assets/AppIcon.png"))
+        .expect("embedded app icon should decode")
+        .to_rgba8();
+    let (width, height) = decoded.dimensions();
+    egui::IconData {
+        rgba: decoded.into_raw(),
+        width,
+        height,
+    }
+}
+
 pub(crate) fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
             .with_inner_size(egui::Vec2::new(DEFAULT_SIZE[0], DEFAULT_SIZE[1]))
             .with_min_inner_size(egui::Vec2::new(MIN_SIZE[0], MIN_SIZE[1]))
-            .with_app_id("moban-player"),
+            .with_app_id("moban-player")
+            .with_icon(app_icon_shared()),
         system_font_fallback: false,
         centered: true,
         ..Default::default()

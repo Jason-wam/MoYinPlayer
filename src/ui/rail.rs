@@ -210,6 +210,7 @@ pub fn draw(v: &mut View, rect: Rect) {
                     | SourceId::Douyin
                     | SourceId::DouyinJingxuan
                     | SourceId::Hongguo => Icon::Play,
+                    SourceId::AppleCms => Icon::FilmStrip,
                     SourceId::Smb => Icon::HardDrives,
                 },
                 Rect::from_min_size(

@@ -282,7 +282,7 @@ fn douyin_film_mapping_and_play_cache() {
 fn douyin_plugin_defaults_and_demo_library() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = reset_world();
-    assert_eq!(SourceId::ALL.len(), 8);
+    assert_eq!(SourceId::ALL.len(), 9);
     assert_eq!(SourceId::Douyin.name(), "抖音");
     assert_eq!(SourceId::Douyin.action_label(), "填写 Cookie");
     assert!(plugin::is_enabled(SourceId::Douyin));
@@ -682,7 +682,7 @@ fn jingxuan_plugin_defaults_are_independent_from_douyin() {
     assert_eq!(SourceId::DouyinJingxuan.action_label(), "填写 Cookie");
     assert_eq!(SourceId::DouyinJingxuan.stage(), "内置");
     assert!(SourceId::ALL.contains(&SourceId::DouyinJingxuan));
-    assert_eq!(SourceId::ALL.len(), 8);
+    assert_eq!(SourceId::ALL.len(), 9);
     assert!(plugin::set_active(SourceId::DouyinJingxuan));
     assert_eq!(
         film::library().len(),

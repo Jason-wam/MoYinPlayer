@@ -7,6 +7,7 @@ pub mod douyin_sign;
 pub mod engine;
 pub mod hongguo;
 pub mod jellyfin;
+pub mod maccms;
 pub mod probe;
 pub mod scan;
 pub mod smb;

@@ -129,9 +129,11 @@ fn film_from_record(record: &HistoryRecord) -> &'static Film {
 
 fn record_from_film(source: SourceId, film: &Film, position: f64, played_at: u64) -> HistoryRecord {
     let mut cn = film.cn.to_owned();
-    if source == SourceId::Hongguo
-        && !film.director.trim().is_empty()
+    if (source == SourceId::Hongguo
         && crate::media::hongguo::parse_episode_film_id(film.id).is_some()
+        || source == SourceId::AppleCms
+            && crate::media::maccms::parse_episode_film_id(film.id).is_some())
+        && !film.director.trim().is_empty()
     {
         let prefix = format!("{} · ", film.director);
         if !cn.starts_with(&prefix) {

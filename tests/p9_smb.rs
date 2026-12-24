@@ -214,7 +214,7 @@ fn smb_config_credentials_and_compat_roundtrip() {
     assert_eq!(cfg.active_source, SourceId::Smb);
     assert_eq!(
         cfg.enabled,
-        [true, false, true, true, true, true, true, true]
+        [true, false, true, true, true, true, true, true, true]
     );
     assert_eq!(cfg.smb.shares.len(), 1);
     assert_eq!(cfg.smb.shares[0].name, "客厅 NAS");

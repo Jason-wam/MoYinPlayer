@@ -83,6 +83,7 @@ impl Drop for TempDir {
 struct ServerState {
     valid_tokens: Mutex<Vec<String>>,
     log: Arc<Mutex<Vec<String>>>,
+    reports: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     empty: AtomicBool,
     paged: AtomicBool,
     video: Vec<u8>,
@@ -104,6 +105,7 @@ impl MockJellyfin {
         let state = Arc::new(ServerState {
             valid_tokens: Mutex::new(vec!["tok-123".to_owned(), "api-key-ok".to_owned()]),
             log: Arc::new(Mutex::new(Vec::new())),
+            reports: Arc::new(Mutex::new(Vec::new())),
             empty: AtomicBool::new(false),
             paged: AtomicBool::new(false),
             video,
@@ -138,6 +140,10 @@ impl MockJellyfin {
 
     fn log(&self) -> Vec<String> {
         self.state.log.lock().unwrap().clone()
+    }
+
+    fn reports(&self) -> Vec<(String, serde_json::Value)> {
+        self.state.reports.lock().unwrap().clone()
     }
 
     fn remove_token(&self, token: &str) {
@@ -350,6 +356,24 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ServerState>) {
         return;
     }
 
+    if method == "POST" && path.starts_with("/Sessions/Playing") {
+        if !token_valid(state, &request) {
+            json_response(
+                &mut stream,
+                "401 Unauthorized",
+                serde_json::json!({ "Message": "Unauthorized" }),
+            );
+            return;
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        if let Ok(mut reports) = state.reports.lock() {
+            reports.push((path.to_owned(), parsed));
+        }
+        respond(&mut stream, "204 No Content", "application/json", b"", &[]);
+        return;
+    }
+
     if path == "/System/Info" {
         if token_valid(state, &request) {
             json_response(
@@ -491,6 +515,11 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ServerState>) {
                         "OriginalTitle": "Star Harbor Chronicle",
                         "ProductionYear": 2024,
                         "RunTimeTicks": 54_000_000_000_i64,
+                        "UserData": {
+                            "PlaybackPositionTicks": 12_000_000_000_i64,
+                            "PlayedPercentage": 22.2,
+                            "Played": false
+                        },
                         "Overview": "一部关于港口的科幻悬疑片。",
                         "CommunityRating": 8.4,
                         "Genres": ["科幻", "悬疑"],
@@ -514,6 +543,11 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ServerState>) {
                         "OriginalTitle": "Silent Signal",
                         "ProductionYear": 2021,
                         "RunTimeTicks": 42_000_000_000_i64,
+                        "UserData": {
+                            "PlaybackPositionTicks": 42_000_000_000_i64,
+                            "PlayedPercentage": 100.0,
+                            "Played": true
+                        },
                         "Genres": ["纪录"],
                         "Path": "/media/movies/SilentSignal.mkv",
                         "ImageTags": { "Primary": "p2" },
@@ -1411,6 +1445,7 @@ fn sample_outcome(server_url: &str, token: &str) -> FetchOutcome {
         file_name: format!("{id}.mkv"),
         stream_url: format!("{server_url}/Videos/{id}/stream?static=true&mediaSourceId={id}"),
         poster_url: None,
+        playback_position_secs: 0,
     };
     FetchOutcome {
         kind: moban_player::media::jellyfin::ServerKind::Jellyfin,
@@ -2082,4 +2117,84 @@ fn installed_prefs(dir: &std::path::Path) -> jellyfin::JellyfinPrefs {
     let cache = std::fs::read_to_string(dir.join("jellyfin_library.json")).unwrap();
     let value: serde_json::Value = serde_json::from_str(&cache).unwrap();
     serde_json::from_value(value["prefs"].clone()).unwrap()
+}
+
+// ── 测试：播放进度上报与 UserData 续播恢复 ──────────────────────────────
+
+#[test]
+fn jellyfin_playback_reports_and_userdata_resume() {
+    let _lock = WORLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = reset_world();
+    let dir = TempDir::new("progress-sync");
+    let server = MockJellyfin::start(Vec::new());
+    let client = proto::JellyfinClient::new(&server.base_url()).unwrap();
+
+    // 1) 拉取片库时解析 UserData：未看完的影片带续播位置，已看完的影片从头开始。
+    let films = client.fetch_library("tok-123", "user-1").unwrap();
+    let resumed = films.iter().find(|f| f.id == "movie-1").unwrap();
+    assert_eq!(resumed.playback_position_secs, 1200);
+    let finished = films.iter().find(|f| f.id == "movie-2").unwrap();
+    assert_eq!(finished.playback_position_secs, 0);
+
+    // 2) 缓存重启恢复后，影片初始进度保持服务端续播位置。
+    let mut outcome = sample_outcome(&server.base_url(), "tok-123");
+    outcome.films = films;
+    let installed = jellyfin::commit_outcome(&dir.path, &outcome);
+    let resumed_film = installed
+        .films
+        .iter()
+        .find(|f| f.id == "jellyfin-movie-1")
+        .unwrap();
+    assert_eq!(resumed_film.progress, 1200);
+    let finished_film = installed
+        .films
+        .iter()
+        .find(|f| f.id == "jellyfin-movie-2")
+        .unwrap();
+    assert_eq!(finished_film.progress, 0);
+
+    // 3) 开始 / 进度 / 停止上报的路径、令牌与 JSON 字段。
+    let report = |position_secs| proto::PlaybackReport {
+        token: "tok-123",
+        user_id: "user-1",
+        item_id: "movie-1",
+        session_id: "sess-1",
+        position_secs,
+    };
+    client.report_playback_start(&report(120)).unwrap();
+    client
+        .report_playback_progress(&report(180), true, "Pause")
+        .unwrap();
+    client.report_playback_stopped(&report(300)).unwrap();
+
+    let reports = server.reports();
+    assert_eq!(reports.len(), 3, "应分别上报 Start / Progress / Stopped");
+    assert_eq!(reports[0].0, "/Sessions/Playing");
+    assert_eq!(reports[0].1["ItemId"], "movie-1");
+    assert_eq!(reports[0].1["PositionTicks"], 1_200_000_000_i64);
+    assert_eq!(reports[0].1["PlaySessionId"], "sess-1");
+    assert_eq!(reports[0].1["PlayMethod"], "DirectPlay");
+    assert_eq!(reports[0].1["UserId"], "user-1");
+
+    assert_eq!(reports[1].0, "/Sessions/Playing/Progress");
+    assert_eq!(reports[1].1["PositionTicks"], 1_800_000_000_i64);
+    assert_eq!(reports[1].1["IsPaused"], true);
+    assert_eq!(reports[1].1["EventName"], "Pause");
+
+    assert_eq!(reports[2].0, "/Sessions/Playing/Stopped");
+    assert_eq!(reports[2].1["PositionTicks"], 3_000_000_000_i64);
+    assert_eq!(reports[2].1["PlaySessionId"], "sess-1");
+
+    // 4) 令牌失效时返回鉴权错误，供应用层标记需要重新登录。
+    let bad = proto::PlaybackReport {
+        token: "bad-token",
+        user_id: "user-1",
+        item_id: "movie-1",
+        session_id: "sess-1",
+        position_secs: 10,
+    };
+    let err = client
+        .report_playback_progress(&bad, false, "TimeUpdate")
+        .unwrap_err();
+    assert!(err.is_auth());
 }

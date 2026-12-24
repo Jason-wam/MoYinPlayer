@@ -1,4 +1,4 @@
-//! 「片库插件」管理面板：模态卡片列表（本地 / Jellyfin / Emby / Bilibili / 抖音 / SMB / 抖音精选）。
+//! 「片库插件」管理面板：模态卡片列表（本地 / Jellyfin / Emby / Bilibili / 抖音 / SMB / 抖音精选 / 红果短剧 / 苹果 CMS）。
 //!
 //! P1 只做来源注册、启停、切换与接入说明展开，不发起任何网络请求；视觉沿用片库
 //! Overlay 的深色面板、遮罩、圆角与暖琥珀强调色。
@@ -19,6 +19,7 @@ const INTRO_H: f32 = 34.0;
 const CARD_H: f32 = 78.0;
 const CARD_GAP: f32 = 8.0;
 const CARD_GAP_COMPACT: f32 = 6.0;
+const CARD_H_MIN: f32 = 64.0;
 const FOOTER_H: f32 = 54.0;
 const SWITCH_W: f32 = 38.0;
 const SWITCH_H: f32 = 22.0;
@@ -32,15 +33,28 @@ const DEFAULT_HINT: &str = "点击来源卡片切换当前片库；右侧开关�
 pub struct PluginLayout {
     pub panel: Rect,
     pub close: Rect,
-    pub cards: [Rect; 8],
+    pub cards: [Rect; 9],
     /// 卡片可点击切换来源的区域（排除右侧开关与操作按钮）。
-    pub bodies: [Rect; 8],
+    pub bodies: [Rect; 9],
     /// 在线插件的启停开关；本地片库为 None。
-    pub toggles: [Option<Rect>; 8],
-    pub actions: [Rect; 8],
+    pub toggles: [Option<Rect>; 9],
+    pub actions: [Rect; 9],
+    /// 卡片列表的可视区域（上接简介、下邻底栏）；滚动时只展示落在其中的卡片。
+    pub list_area: Rect,
+    /// 当前首行对应的来源索引。
+    pub visible_start: usize,
+    /// 当前可见的卡片行数。
+    pub visible_rows: usize,
+    /// 内容行数超过可视行数时为 true。
+    pub scrollable: bool,
 }
 
+/// 默认从首行开始布局（与窗口足够高时的静态布局一致）。
 pub fn layout(screen: Rect) -> PluginLayout {
+    layout_with_start(screen, 0)
+}
+
+pub fn layout_with_start(screen: Rect, requested_start: usize) -> PluginLayout {
     let panel_w = PANEL_W
         .min(screen.width() - 32.0)
         .max(320.0)
@@ -49,14 +63,31 @@ pub fn layout(screen: Rect) -> PluginLayout {
     let full_h =
         HEADER_H + INTRO_H + count as f32 * CARD_H + (count - 1) as f32 * CARD_GAP + FOOTER_H;
     let panel_h = full_h.min((screen.height() - 24.0).max(240.0));
-    let gap = if panel_h < full_h {
-        CARD_GAP_COMPACT
-    } else {
-        CARD_GAP
-    };
-    let cards_avail = (panel_h - HEADER_H - INTRO_H - FOOTER_H).max(120.0);
-    let card_h = ((cards_avail - (count - 1) as f32 * gap) / count as f32).clamp(64.0, CARD_H);
     let panel = Rect::from_center_size(screen.center(), Vec2::new(panel_w, panel_h));
+
+    let list_top = panel.top() + HEADER_H + INTRO_H;
+    let list_bottom = panel.bottom() - FOOTER_H;
+    let cards_avail = (list_bottom - list_top).max(CARD_H_MIN);
+    let full_cards_h = count as f32 * CARD_H + (count - 1) as f32 * CARD_GAP;
+    let (visible_rows, gap, card_h) = if cards_avail + 0.5 >= full_cards_h {
+        (count, CARD_GAP, CARD_H)
+    } else {
+        let fit_rows =
+            (((cards_avail + CARD_GAP_COMPACT) / (CARD_H_MIN + CARD_GAP_COMPACT)).floor() as usize)
+                .clamp(1, count);
+        if fit_rows >= count {
+            let h = ((cards_avail - (count - 1) as f32 * CARD_GAP_COMPACT) / count as f32)
+                .clamp(CARD_H_MIN, CARD_H);
+            (count, CARD_GAP_COMPACT, h)
+        } else {
+            let h = ((cards_avail - (fit_rows - 1) as f32 * CARD_GAP_COMPACT) / fit_rows as f32)
+                .clamp(CARD_H_MIN, CARD_H);
+            (fit_rows, CARD_GAP_COMPACT, h)
+        }
+    };
+    let scrollable = visible_rows < count;
+    let max_start = count.saturating_sub(visible_rows);
+    let visible_start = requested_start.min(max_start);
 
     let close = Rect::from_center_size(
         Pos2::new(panel.right() - PAD_X - 14.0, panel.top() + HEADER_H * 0.5),
@@ -65,15 +96,19 @@ pub fn layout(screen: Rect) -> PluginLayout {
 
     let card_x = panel.left() + PAD_X;
     let card_w = (panel.width() - PAD_X * 2.0).max(40.0);
-    let cards_top = panel.top() + HEADER_H + INTRO_H;
-    let mut cards = [Rect::NOTHING; 8];
-    let mut bodies = [Rect::NOTHING; 8];
-    let mut toggles = [None; 8];
-    let mut actions = [Rect::NOTHING; 8];
+    let cards_top = list_top;
+    let mut cards = [Rect::NOTHING; 9];
+    let mut bodies = [Rect::NOTHING; 9];
+    let mut toggles = [None; 9];
+    let mut actions = [Rect::NOTHING; 9];
 
     for (i, source) in SourceId::ALL.into_iter().enumerate() {
+        if i < visible_start || i >= visible_start + visible_rows {
+            continue;
+        }
+        let row = i - visible_start;
         let card = Rect::from_min_size(
-            Pos2::new(card_x, cards_top + i as f32 * (card_h + gap)),
+            Pos2::new(card_x, cards_top + row as f32 * (card_h + gap)),
             Vec2::new(card_w, card_h),
         );
         cards[i] = card;
@@ -111,6 +146,13 @@ pub fn layout(screen: Rect) -> PluginLayout {
         bodies,
         toggles,
         actions,
+        list_area: Rect::from_min_max(
+            Pos2::new(card_x, list_top),
+            Pos2::new(panel.right() - PAD_X, list_bottom),
+        ),
+        visible_start,
+        visible_rows,
+        scrollable,
     }
 }
 
@@ -121,6 +163,7 @@ fn source_icon(source: SourceId) -> Icon {
         SourceId::Bilibili | SourceId::Douyin | SourceId::DouyinJingxuan | SourceId::Hongguo => {
             Icon::Play
         }
+        SourceId::AppleCms => Icon::FilmStrip,
         SourceId::Smb => Icon::HardDrives,
     }
 }
@@ -130,7 +173,8 @@ pub fn draw(v: &mut View, screen: Rect) {
     // 与片库 Overlay 一致的遮罩与面板层次。
     p.rect_filled(screen, 0.0, theme::rgba(4, 8, 11, 184));
 
-    let l = layout(screen);
+    let count = SourceId::ALL.len();
+    let l = layout_with_start(screen, v.state.plugin_list_start);
     let panel = l.panel;
 
     if v.state.jellyfin_dialog.is_none()
@@ -138,6 +182,7 @@ pub fn draw(v: &mut View, screen: Rect) {
         && v.state.douyin_dialog.is_none()
         && v.state.smb_dialog.is_none()
         && v.state.local_dialog.is_none()
+        && v.state.maccms_dialog.is_none()
         && scrim_clicked(v.ui, screen, panel)
     {
         v.push(PlaybackAction::ClosePluginPanel);
@@ -240,9 +285,51 @@ pub fn draw(v: &mut View, screen: Rect) {
         HAlign::Left,
     );
 
-    // ── 6 张来源卡片（窗口偏矮时压缩卡片高度，避免盖住底栏）───────────
+    // ── 来源卡片：窗口足够高时全部展示；偏矮时只展示能放下的行并按行滚动 ──
     for (i, source) in SourceId::ALL.into_iter().enumerate() {
+        if l.cards[i].width() <= 0.0 {
+            continue;
+        }
         draw_card(v, &l, i, source);
+    }
+    if l.scrollable && v.ui.rect_contains_pointer(l.list_area) {
+        let delta = v.ui.input(|i| i.smooth_scroll_delta.y);
+        if delta.abs() > 0.5 {
+            let step = (delta.abs() / 36.0).floor().max(1.0) as usize;
+            let max_start = count.saturating_sub(l.visible_rows);
+            let next = if delta > 0.0 {
+                l.visible_start.saturating_sub(step)
+            } else {
+                (l.visible_start + step).min(max_start)
+            };
+            if next != l.visible_start {
+                v.push(PlaybackAction::SetPluginScroll(next));
+            }
+        }
+    }
+    if l.scrollable {
+        let p = v.painter();
+        let track = Rect::from_min_max(
+            Pos2::new(panel.right() - 9.0, l.list_area.top() + 2.0),
+            Pos2::new(panel.right() - 5.0, l.list_area.bottom() - 2.0),
+        );
+        p.rect_filled(track, CornerRadius::same(2), theme::ink_alpha(14));
+        let thumb_h =
+            (track.height() * l.visible_rows as f32 / count as f32).clamp(26.0, track.height());
+        let max_start = count.saturating_sub(l.visible_rows);
+        let offset = if max_start == 0 {
+            0.0
+        } else {
+            l.visible_start as f32 / max_start as f32
+        };
+        let thumb = Rect::from_min_size(
+            Pos2::new(
+                track.left(),
+                track.top() + (track.height() - thumb_h) * offset,
+            ),
+            Vec2::new(track.width(), thumb_h),
+        );
+        p.rect_filled(thumb, CornerRadius::same(2), theme::ink_alpha(54));
     }
 
     // ── 底栏：当前接入说明 + Esc ─────────────────────────────────────
@@ -291,6 +378,7 @@ pub fn draw(v: &mut View, screen: Rect) {
                 "请先启用抖音精选插件，即可复用抖音 Cookie 浏览精选中长视频。"
             }
             SourceId::Hongguo => "请先启用红果短剧插件，即可免登录浏览推荐与搜索。",
+            SourceId::AppleCms => "请先启用苹果 CMS 插件，即可添加管理接口。",
             SourceId::Local => {
                 "点击「设置目录」添加多个本地视频文件夹；保存后合并扫描为一个片库，离线可用。"
             }

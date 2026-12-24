@@ -261,6 +261,45 @@ fn bilibili_collection_bar_state_and_play_item_switch_queue() {
 }
 
 #[test]
+fn collection_remembers_cover_urls_for_lazy_queue_covers() {
+    let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let _guard = reset_world();
+    active_bili();
+    let mut first = bili_video("BV1COV1", "封面一");
+    first.cover_url = "//i0.hdslb.com/bfs/archive/first.jpg".to_owned();
+    let mut second = bili_video("BV1COV2", "封面二");
+    second.cover_url = "https://i0.hdslb.com/bfs/archive/second.jpg".to_owned();
+    bilibili_model::store_collection("BV1COV1", "封面合集", &[first, second]);
+    assert_eq!(
+        bilibili_model::cover_url_for_film_id("bili-BV1COV1").as_deref(),
+        Some("https://i0.hdslb.com/bfs/archive/first.jpg"),
+        "协议相对封面地址应补全为 https，供可视队列懒加载"
+    );
+    assert_eq!(
+        bilibili_model::cover_url_for_film_id("bili-BV1COV2").as_deref(),
+        Some("https://i0.hdslb.com/bfs/archive/second.jpg")
+    );
+    assert!(bilibili_model::cover_url_for_film_id("bili-UNKNOWN").is_none());
+
+    if !plugin::is_enabled(SourceId::Douyin) {
+        plugin::toggle(SourceId::Douyin);
+    }
+    let mut first = douyin_video("cov-1", "抖音封面一");
+    first.cover_url = "https://p3.douyinpic.com/first.jpeg".to_owned();
+    let mut second = douyin_video("cov-2", "抖音封面二");
+    second.cover_url = "https://p3.douyinpic.com/second.jpeg".to_owned();
+    douyin_model::store_collection("cov-1", "抖音封面合集", &[first, second]);
+    assert_eq!(
+        douyin_model::cover_url_for_film_id("douyin-cov-1").as_deref(),
+        Some("https://p3.douyinpic.com/first.jpeg")
+    );
+    assert_eq!(
+        douyin_model::cover_url_for_film_id("douyin-cov-2").as_deref(),
+        Some("https://p3.douyinpic.com/second.jpeg")
+    );
+}
+
+#[test]
 fn bilibili_resolve_play_parses_ugc_season_collection() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

@@ -11,6 +11,7 @@ pub mod film;
 pub mod history;
 pub mod hongguo;
 pub mod jellyfin;
+pub mod maccms;
 pub mod library;
 pub mod playback;
 pub mod plugin;

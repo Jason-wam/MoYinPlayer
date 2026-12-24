@@ -19,7 +19,8 @@ use super::film::{Chapter, Film};
 use super::jellyfin::{self, decode_poster_rgba, PosterRgba};
 use super::text::normalize_display_text;
 use crate::media::bilibili::{
-    year_from_unix, BiliSource, BilibiliFetch, DownloadedBiliCover, PlayUrl, RemoteBiliVideo,
+    normalize_cover_url, year_from_unix, BiliSource, BilibiliFetch, DownloadedBiliCover, PlayUrl,
+    RemoteBiliVideo,
 };
 
 pub const CREDENTIAL_SLOT_KEY: &str = "bilibili";
@@ -191,10 +192,42 @@ fn collection_cache() -> &'static RwLock<HashMap<String, BiliCollectionView>> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// 合集 / 浏览列表中视频封面地址缓存（bvid → cover_url），供队列滚动到未缓存条目时按需下载封面。
+fn cover_url_cache() -> &'static RwLock<HashMap<String, String>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 记录远程视频的封面地址，不触发下载；真正进入可视区后再懒加载。
+pub fn register_cover_urls(videos: &[RemoteBiliVideo]) {
+    if videos.is_empty() {
+        return;
+    }
+    let mut guard = cover_url_cache()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    for video in videos {
+        let url = normalize_cover_url(&video.cover_url);
+        if !video.bvid.trim().is_empty() && !url.is_empty() {
+            guard.insert(video.bvid.trim().to_owned(), url);
+        }
+    }
+}
+
+pub fn cover_url_for_film_id(film_id: &str) -> Option<String> {
+    let bvid = bvid_from_film_id(film_id)?;
+    cover_url_cache()
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(bvid)
+        .cloned()
+}
+
 pub fn store_collection(owner_bvid: &str, title: &str, videos: &[RemoteBiliVideo]) {
     if videos.len() < 2 {
         return;
     }
+    register_cover_urls(videos);
     let title = title.trim();
     let view = BiliCollectionView {
         source: super::plugin::SourceId::Bilibili,
@@ -234,6 +267,10 @@ pub fn collection_for_film_id(film_id: &str) -> Option<BiliCollectionView> {
 
 pub fn clear_collections() {
     collection_cache()
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
+    cover_url_cache()
         .write()
         .unwrap_or_else(|err| err.into_inner())
         .clear();

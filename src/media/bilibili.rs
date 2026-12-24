@@ -1141,7 +1141,12 @@ impl BilibiliClient {
             .take(24)
             .map(|video| (format!("bili-{}", video.bvid), video.cover_url.clone()))
             .collect();
-        self.download_covers(&jobs).0
+        self.fetch_posters_by_jobs(&jobs)
+    }
+
+    /// 按 `(影片 id, 封面 URL)` 精确下载封面，供可视队列条目按需补图。
+    pub fn fetch_posters_by_jobs(&self, jobs: &[(String, String)]) -> Vec<DownloadedBiliCover> {
+        self.download_covers(jobs).0
     }
 
     /// 拉取「稍后再看」。
@@ -1359,7 +1364,7 @@ impl BilibiliClient {
     }
 }
 
-fn normalize_cover_url(raw: &str) -> String {
+pub fn normalize_cover_url(raw: &str) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
         String::new()

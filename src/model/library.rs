@@ -5,11 +5,13 @@ use super::douyin as douyin_model;
 use super::film::{self, Film};
 use super::hongguo as hongguo_model;
 use super::jellyfin::{self, LibraryNode, LibraryNodeKind};
+use super::maccms as maccms_model;
 use super::plugin;
 use super::smb;
 use crate::media::bilibili::{BiliBrowsePage, BiliFeedRequest, BiliHistoryCursor, CATEGORIES};
 use crate::media::douyin::{DouyinBrowsePage, DouyinFeedRequest, JINGXUAN_CATEGORIES};
 use crate::media::hongguo::{HongguoBrowsePage, HongguoFeedRequest, HONGGUO_CHANNELS};
+use crate::media::maccms::MacCmsPage;
 
 /// 参考稿题头里的 mock 片库总量（`N / 24 · 本机片库`）。
 pub const LIBRARY_TOTAL: usize = 24;
@@ -1329,6 +1331,234 @@ impl HongguoBrowse {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct MacCmsBrowseItem {
+    pub film: &'static Film,
+}
+
+impl PartialEq for MacCmsBrowseItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.film.id == other.film.id
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MacCmsListState {
+    pub items: Vec<MacCmsBrowseItem>,
+    pub page: u32,
+    pub page_count: u32,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub loaded_once: bool,
+    pub error: Option<String>,
+}
+
+/// 苹果 CMS 浏览状态：根目录列出所有已配置接口，进入某个接口后展示其分页影片列表。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MacCmsBrowse {
+    pub api_id: Option<String>,
+    pub list: MacCmsListState,
+    pub search: MacCmsListState,
+    pub search_keyword: String,
+    pub load_more_requested: bool,
+}
+
+impl MacCmsBrowse {
+    pub fn reset_for_open(&mut self) {
+        self.api_id = None;
+        self.list = MacCmsListState::default();
+        self.search = MacCmsListState::default();
+        self.search_keyword.clear();
+        self.load_more_requested = false;
+    }
+
+    pub fn select_api(&mut self, id: String) {
+        self.reset_for_open();
+        self.api_id = Some(id);
+    }
+
+    pub fn back_to_root(&mut self) {
+        self.reset_for_open();
+    }
+
+    pub fn request_more(&mut self) {
+        self.load_more_requested = true;
+    }
+
+    pub fn cancel_loading(&mut self) {
+        self.list.loading = false;
+        self.list.loading_more = false;
+        self.search.loading = false;
+        self.search.loading_more = false;
+    }
+
+    pub fn retry(&mut self) {
+        if !self.search_keyword.is_empty() {
+            self.search.error = None;
+            self.search.loaded_once = false;
+            self.search.loading = false;
+            self.search.loading_more = false;
+        } else {
+            self.list.error = None;
+            self.list.loaded_once = false;
+            self.list.loading = false;
+            self.list.loading_more = false;
+        }
+        self.load_more_requested = false;
+    }
+
+    pub fn is_loading(&self, query: &str) -> bool {
+        let query = query.trim();
+        if !query.is_empty() {
+            self.search_keyword == query && (self.search.loading || self.search.loading_more)
+        } else {
+            self.list.loading || self.list.loading_more
+        }
+    }
+
+    fn search_targets(&self, prefs: &maccms_model::MacCmsPrefs) -> Vec<String> {
+        if let Some(api_id) = self.api_id.as_deref() {
+            if prefs.api(api_id).is_some() {
+                return vec![api_id.to_owned()];
+            }
+        }
+        prefs.apis.iter().map(|api| api.id.clone()).collect()
+    }
+
+    /// 计算下一次分页请求；输入框变化但未提交时不会发起搜索。
+    pub fn next_request(
+        &mut self,
+        query: &str,
+        submitted: bool,
+    ) -> Option<maccms_model::MacCmsFeedRequest> {
+        let prefs = maccms_model::prefs();
+        let keyword = query.trim();
+        if !keyword.is_empty() {
+            if !submitted {
+                return None;
+            }
+            if self.search_keyword != keyword {
+                self.search = MacCmsListState::default();
+                self.search_keyword = keyword.to_owned();
+                self.load_more_requested = false;
+                if self.search.loading {
+                    return None;
+                }
+                let targets = self.search_targets(&prefs);
+                if targets.is_empty() {
+                    return None;
+                }
+                self.search.loading = true;
+                self.search.error = None;
+                return Some(maccms_model::MacCmsFeedRequest {
+                    targets,
+                    page: 1,
+                    keyword: keyword.to_owned(),
+                });
+            }
+            if self.search.loading || self.search.loading_more || !self.search.loaded_once {
+                return None;
+            }
+            if self.search.error.is_some() {
+                return None;
+            }
+            if self.load_more_requested && self.search.page < self.search.page_count {
+                let targets = self.search_targets(&prefs);
+                if targets.is_empty() {
+                    return None;
+                }
+                self.load_more_requested = false;
+                self.search.loading_more = true;
+                return Some(maccms_model::MacCmsFeedRequest {
+                    targets,
+                    page: self.search.page + 1,
+                    keyword: keyword.to_owned(),
+                });
+            }
+            return None;
+        }
+        let api_id = self.api_id.clone()?;
+        prefs.api(&api_id)?;
+        if self.list.loading || self.list.loading_more {
+            return None;
+        }
+        if !self.list.loaded_once || self.list.error.is_some() && self.list.items.is_empty() {
+            if self.list.error.is_some() && !self.load_more_requested {
+                return None;
+            }
+            self.list.loading = true;
+            self.list.error = None;
+            return Some(maccms_model::MacCmsFeedRequest {
+                targets: vec![api_id],
+                page: 1,
+                keyword: String::new(),
+            });
+        }
+        if self.load_more_requested && self.list.page < self.list.page_count {
+            self.load_more_requested = false;
+            self.list.loading_more = true;
+            return Some(maccms_model::MacCmsFeedRequest {
+                targets: vec![api_id],
+                page: self.list.page + 1,
+                keyword: String::new(),
+            });
+        }
+        None
+    }
+
+    fn commit_into(state: &mut MacCmsListState, page: &MacCmsPage, append: bool) {
+        if !append {
+            state.items.clear();
+        }
+        for film in maccms_model::ingest_page(page) {
+            if !state.items.iter().any(|item| item.film.id == film.id) {
+                state.items.push(MacCmsBrowseItem { film });
+            }
+        }
+        state.page = page.page;
+        state.page_count = page.page_count.max(1);
+        state.loaded_once = true;
+        state.loading = false;
+        state.loading_more = false;
+        state.error = None;
+    }
+
+    pub fn commit_page(
+        &mut self,
+        request: &maccms_model::MacCmsFeedRequest,
+        page: &MacCmsPage,
+    ) -> bool {
+        if !request.keyword.is_empty() {
+            if request.keyword != self.search_keyword {
+                return false;
+            }
+            Self::commit_into(&mut self.search, page, request.page > 1);
+            return true;
+        }
+        if self.api_id.as_deref() != request.targets.first().map(String::as_str) {
+            return false;
+        }
+        Self::commit_into(&mut self.list, page, request.page > 1);
+        true
+    }
+
+    pub fn fail(&mut self, request: &maccms_model::MacCmsFeedRequest, message: String) {
+        if !request.keyword.is_empty() {
+            self.search.loading = false;
+            self.search.loading_more = false;
+            self.search.error = Some(message);
+            self.search.loaded_once = true;
+            self.load_more_requested = false;
+        } else {
+            self.list.loading = false;
+            self.list.loading_more = false;
+            self.list.error = Some(message);
+            self.list.loaded_once = true;
+            self.load_more_requested = false;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LibraryOverlay {
     pub open: bool,
@@ -1352,6 +1582,8 @@ pub struct LibraryOverlay {
     pub douyin: DouyinBrowse,
     /// 红果短剧浏览页状态（推荐频道 / 搜索）。
     pub hongguo: HongguoBrowse,
+    /// 苹果 CMS 浏览页状态（接口列表 / 分页列表 / 搜索）。
+    pub maccms: MacCmsBrowse,
     /// B 站 / 红果等手动搜索来源是否已提交当前关键词（输入时不自动搜索）。
     pub search_submitted: bool,
     /// SMB 片库中当前的共享筛选（`None` 表示全部共享）。
@@ -1375,6 +1607,7 @@ impl Default for LibraryOverlay {
             bili: BiliBrowse::default(),
             douyin: DouyinBrowse::default(),
             hongguo: HongguoBrowse::default(),
+            maccms: MacCmsBrowse::default(),
             search_submitted: false,
             smb_share: None,
             smb_path: Vec::new(),
@@ -1575,6 +1808,8 @@ impl LibraryOverlay {
                 self.douyin.reset_for_open(category);
             } else if plugin::active() == plugin::SourceId::Hongguo {
                 self.hongguo.reset_for_open();
+            } else if plugin::active() == plugin::SourceId::AppleCms {
+                self.maccms.reset_for_open();
             }
         }
     }
@@ -1593,6 +1828,7 @@ impl LibraryOverlay {
         self.bili.back_to_categories();
         self.douyin.cancel_loading();
         self.hongguo.cancel_loading();
+        self.maccms.cancel_loading();
         self.search_submitted = false;
     }
 
@@ -1653,6 +1889,7 @@ impl LibraryOverlay {
         }
         (self.has_server_tree() && !self.jellyfin_path.is_empty())
             || (self.smb_browsing() && !self.smb_path.is_empty())
+            || (self.maccms_mode() && self.maccms.api_id.is_some())
             || (self.bili_mode() && self.bili.selected_category.is_some())
     }
 
@@ -1665,6 +1902,8 @@ impl LibraryOverlay {
             self.jellyfin_path.pop();
         } else if self.smb_browsing() && !self.smb_path.is_empty() {
             self.smb_path.pop();
+        } else if self.maccms_mode() && self.maccms.api_id.is_some() {
+            self.maccms.back_to_root();
         } else if self.bili_mode() && self.bili.selected_category.is_some() {
             self.bili.back_to_categories();
         } else {
@@ -1701,6 +1940,13 @@ impl LibraryOverlay {
             self.hongguo.search_keyword.clear();
             self.hongguo.load_more_requested = false;
         }
+        if plugin::active() == plugin::SourceId::AppleCms
+            && self.maccms.search_keyword != self.query.trim()
+        {
+            self.maccms.search = MacCmsListState::default();
+            self.maccms.search_keyword.clear();
+            self.maccms.load_more_requested = false;
+        }
     }
 
     /// 用户显式提交搜索（回车或点击搜索按钮）；B 站与红果短剧只在此时发起搜索。
@@ -1716,6 +1962,8 @@ impl LibraryOverlay {
             self.bili.retry();
         } else if self.hongguo_mode() {
             self.hongguo.retry();
+        } else if self.maccms_mode() {
+            self.maccms.retry();
         }
     }
 
@@ -2002,6 +2250,136 @@ impl LibraryOverlay {
         Some(format!("{} · {count} 部{suffix}", self.hongguo.channel()))
     }
 
+    /// 当前来源是否为苹果 CMS 插件（全局播放记录页不进入平台浏览模式）。
+    pub fn maccms_mode(&self) -> bool {
+        !self.global_history_mode() && plugin::active() == plugin::SourceId::AppleCms
+    }
+
+    fn maccms_list_entries(state: &MacCmsListState, loading_text: &str) -> Vec<LibraryEntry> {
+        let mut entries: Vec<LibraryEntry> = state
+            .items
+            .iter()
+            .map(|item| LibraryEntry::Film(item.film))
+            .collect();
+        if let Some(error) = &state.error {
+            entries.push(LibraryEntry::BiliStatus {
+                text: format!("加载失败：{error} · 点击重试"),
+                retry: true,
+            });
+            return entries;
+        }
+        if state.loading || state.loading_more || !state.loaded_once {
+            let text = if state.items.is_empty() {
+                loading_text.to_owned()
+            } else {
+                "正在加载更多…".to_owned()
+            };
+            entries.push(LibraryEntry::BiliStatus { text, retry: false });
+            return entries;
+        }
+        if state.items.is_empty() {
+            entries.push(LibraryEntry::BiliStatus {
+                text: "这里还没有内容".to_owned(),
+                retry: false,
+            });
+        } else if state.page < state.page_count {
+            entries.push(LibraryEntry::BiliMore);
+        }
+        entries
+    }
+
+    fn maccms_entries(&self) -> Vec<LibraryEntry> {
+        let query = self.query.trim();
+        if !query.is_empty() {
+            if !self.search_submitted {
+                let mut entries: Vec<LibraryEntry> = self
+                    .maccms
+                    .search
+                    .items
+                    .iter()
+                    .filter(|_| self.maccms.search_keyword == query)
+                    .map(|item| LibraryEntry::Film(item.film))
+                    .collect();
+                entries.push(LibraryEntry::BiliStatus {
+                    text: "输入关键词后按 Enter 或点击搜索".to_owned(),
+                    retry: false,
+                });
+                return entries;
+            }
+            if self.maccms.search_keyword != query {
+                return vec![LibraryEntry::BiliStatus {
+                    text: "正在搜索苹果 CMS…".to_owned(),
+                    retry: false,
+                }];
+            }
+            return Self::maccms_list_entries(&self.maccms.search, "正在搜索苹果 CMS…");
+        }
+        let prefs = maccms_model::prefs();
+        if prefs.is_empty() {
+            return vec![LibraryEntry::BiliStatus {
+                text: "尚未配置苹果 CMS 接口 · 请在片库插件「管理接口」中添加".to_owned(),
+                retry: false,
+            }];
+        }
+        let Some(api_id) = self.maccms.api_id.as_deref() else {
+            return prefs
+                .apis
+                .iter()
+                .map(|api| LibraryEntry::Folder {
+                    id: api.id.clone(),
+                    name: api.display_name(),
+                    kind: LibraryNodeKind::Library,
+                    count: 0,
+                    loaded: false,
+                })
+                .collect();
+        };
+        if prefs.api(api_id).is_none() {
+            return vec![LibraryEntry::BiliStatus {
+                text: "该接口已删除 · 返回上一级查看其它接口".to_owned(),
+                retry: false,
+            }];
+        }
+        Self::maccms_list_entries(&self.maccms.list, "正在加载苹果 CMS 影片…")
+    }
+
+    pub fn maccms_summary(&self) -> Option<String> {
+        if !self.maccms_mode() {
+            return None;
+        }
+        let prefs = maccms_model::prefs();
+        let query = self.query.trim();
+        if !query.is_empty() {
+            if !self.search_submitted {
+                return Some("等待提交搜索".to_owned());
+            }
+            let count = self.maccms.search.items.len();
+            let suffix = if self.maccms.is_loading(query) {
+                " · 加载中"
+            } else {
+                ""
+            };
+            return Some(format!("搜索 · {count} 部{suffix}"));
+        }
+        let Some(api_id) = self.maccms.api_id.as_deref() else {
+            return Some(format!("{} 个接口 · 按需加载", prefs.apis.len()));
+        };
+        let name = prefs
+            .api(api_id)
+            .map(|api| api.display_name())
+            .unwrap_or_else(|| "苹果 CMS".to_owned());
+        if self.maccms.list.error.is_some() && self.maccms.list.items.is_empty() {
+            return Some(format!("{name} · 加载失败"));
+        }
+        let count = self.maccms.list.items.len();
+        let suffix = if self.maccms.list.loading || self.maccms.list.loading_more {
+            " · 加载中"
+        } else {
+            ""
+        };
+        Some(format!("{name} · {count} 部{suffix}"))
+    }
+
     /// 当前来源是否为抖音插件（含抖音精选；全局播放记录页不进入平台浏览模式）。
     pub fn douyin_mode(&self) -> bool {
         !self.global_history_mode()
@@ -2161,6 +2539,9 @@ impl LibraryOverlay {
         if self.hongguo_mode() {
             return self.hongguo_entries();
         }
+        if self.maccms_mode() {
+            return self.maccms_entries();
+        }
         if self.jellyfin_browsing() {
             let Some(tree) = active_server_tree() else {
                 return Vec::new();
@@ -2279,6 +2660,8 @@ impl LibraryOverlay {
     pub fn navigate_into(&mut self, id: String) {
         if self.smb_mode() {
             self.smb_path.push(id);
+        } else if self.maccms_mode() {
+            self.maccms.select_api(id);
         } else {
             self.jellyfin_path.push(id);
         }

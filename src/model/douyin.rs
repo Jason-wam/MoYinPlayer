@@ -255,11 +255,42 @@ fn collection_cache() -> &'static RwLock<HashMap<String, super::collection::Coll
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// 合集 / 浏览列表封面地址缓存（aweme_id → cover_url），供队列滚动时按需下载封面。
+fn cover_url_cache() -> &'static RwLock<HashMap<String, String>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn register_cover_urls(videos: &[RemoteDouyinVideo]) {
+    if videos.is_empty() {
+        return;
+    }
+    let mut guard = cover_url_cache()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    for video in videos {
+        let url = video.cover_url.trim();
+        if !video.aweme_id.trim().is_empty() && !url.is_empty() {
+            guard.insert(video.aweme_id.trim().to_owned(), url.to_owned());
+        }
+    }
+}
+
+pub fn cover_url_for_film_id(film_id: &str) -> Option<String> {
+    let aweme_id = aweme_id_from_film_id(film_id)?;
+    cover_url_cache()
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(aweme_id)
+        .cloned()
+}
+
 /// 缓存当前视频所属合集，并把同一合集写入每个成员 aweme_id 下，供切换后继续读取。
 pub fn store_collection(owner_aweme_id: &str, title: &str, videos: &[RemoteDouyinVideo]) {
     if videos.len() < 2 {
         return;
     }
+    register_cover_urls(videos);
     let title = title.trim();
     let source = match super::plugin::active() {
         super::plugin::SourceId::DouyinJingxuan => super::plugin::SourceId::DouyinJingxuan,
@@ -304,6 +335,10 @@ pub fn collection_for_film_id(film_id: &str) -> Option<super::collection::Collec
 
 pub fn clear_collections() {
     collection_cache()
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
+    cover_url_cache()
         .write()
         .unwrap_or_else(|err| err.into_inner())
         .clear();

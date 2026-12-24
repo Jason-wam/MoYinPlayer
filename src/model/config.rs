@@ -20,6 +20,7 @@ use super::danmaku::DanmakuSettings;
 use super::douyin::DouyinPrefs;
 use super::history::HistoryRecord;
 use super::jellyfin::JellyfinPrefs;
+use super::maccms::MacCmsPrefs;
 use super::playback::{Settings, RATES, SIDE_MAX_W, SIDE_MIN_W};
 use super::plugin::SourceId;
 use super::smb::SmbPrefs;
@@ -29,18 +30,18 @@ const CONFIG_DIR_NAME: &str = "MoBanPlayer";
 const CONFIG_DIR_NAME_UNIX: &str = "moban-player";
 const CONFIG_FILE: &str = "state.json";
 
-fn default_enabled() -> [bool; 8] {
-    [true; 8]
+fn default_enabled() -> [bool; 9] {
+    [true; 9]
 }
 
-/// 兼容旧版 4 / 5 / 6 / 7 项 `enabled` 配置：读到更短的数组时补齐为默认启用（新增来源默认启用）。
-fn deserialize_enabled<'de, D>(deserializer: D) -> Result<[bool; 8], D::Error>
+/// 兼容旧版 4 / 5 / 6 / 7 / 8 项 `enabled` 配置：读到更短的数组时补齐为默认启用（新增来源默认启用）。
+fn deserialize_enabled<'de, D>(deserializer: D) -> Result<[bool; 9], D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let values = Vec::<bool>::deserialize(deserializer)?;
-    let mut enabled = [true; 8];
-    for (index, value) in values.into_iter().take(8).enumerate() {
+    let mut enabled = [true; 9];
+    for (index, value) in values.into_iter().take(9).enumerate() {
         enabled[index] = value;
     }
     Ok(enabled)
@@ -53,7 +54,7 @@ pub struct AppConfig {
     pub active_source: SourceId,
     /// 顺序与 `SourceId::ALL` 一致；第 0 项（本地）始终为 true。
     #[serde(default = "default_enabled", deserialize_with = "deserialize_enabled")]
-    pub enabled: [bool; 8],
+    pub enabled: [bool; 9],
     pub settings: Settings,
     pub volume: u8,
     pub muted: bool,
@@ -86,6 +87,8 @@ pub struct AppConfig {
     pub play_history: Vec<HistoryRecord>,
     /// SMB / 局域网共享配置（多个共享项；密码存独立凭据文件）。
     pub smb: SmbPrefs,
+    /// 苹果 CMS 接口配置（支持多个 API）。
+    pub maccms: MacCmsPrefs,
 }
 
 impl Default for AppConfig {
@@ -114,6 +117,7 @@ impl Default for AppConfig {
             danmaku: DanmakuSettings::default(),
             play_history: Vec::new(),
             smb: SmbPrefs::default(),
+            maccms: MacCmsPrefs::default(),
         }
     }
 }
@@ -188,6 +192,7 @@ impl AppConfig {
         self.play_history
             .retain(|record| seen_history.insert((record.source, record.film_id.clone())));
         self.smb = std::mem::take(&mut self.smb).normalized();
+        self.maccms = std::mem::take(&mut self.maccms).normalized();
         self
     }
 }

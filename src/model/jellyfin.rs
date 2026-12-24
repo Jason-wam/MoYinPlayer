@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -112,6 +112,98 @@ static RUNTIME: RwLock<Runtime> = RwLock::new(new_runtime());
 /// Emby 运行期（P4）：与 Jellyfin 完全隔离，切换来源互不覆盖。
 static EMBY_RUNTIME: RwLock<Runtime> = RwLock::new(new_runtime());
 
+/// 远程海报地址缓存（film id → (服务器类型, 海报 URL)），供可视队列按需补图。
+fn poster_url_cache() -> &'static RwLock<HashMap<String, (ServerKind, String)>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, (ServerKind, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn register_remote_poster_urls(kind: ServerKind, films: &[RemoteFilm]) {
+    let mut guard = poster_url_cache()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    for film in films {
+        let Some(url) = film.poster_url.as_deref().map(str::trim) else {
+            continue;
+        };
+        if url.is_empty() {
+            continue;
+        }
+        guard.insert(kind.film_id(&film.id), (kind, url.to_owned()));
+    }
+}
+
+fn register_cached_poster_urls(kind: ServerKind, films: &[CachedFilm]) {
+    let mut guard = poster_url_cache()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    for film in films {
+        let Some(url) = film.poster_url.as_deref().map(str::trim) else {
+            continue;
+        };
+        if url.is_empty() {
+            continue;
+        }
+        guard.insert(film.id.clone(), (kind, url.to_owned()));
+    }
+}
+
+fn clear_poster_urls_for(kind: ServerKind) {
+    poster_url_cache()
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .retain(|_, (entry_kind, _)| *entry_kind != kind);
+}
+
+/// 取某部远程影片的海报地址（仅服务端确实提供封面时存在）。
+pub fn poster_url_for_film_id(film_id: &str) -> Option<(ServerKind, String)> {
+    poster_url_cache()
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(film_id)
+        .cloned()
+}
+
+/// 将懒加载下载完成的一批海报落盘并回写片库缓存中的 `poster_file`；返回成功写入的 film id。
+pub fn write_posters_lazy(config_dir: &Path, posters: &[DownloadedPoster]) -> Vec<String> {
+    let mut written = Vec::new();
+    for kind in [ServerKind::Jellyfin, ServerKind::Emby] {
+        let group: Vec<&DownloadedPoster> = posters
+            .iter()
+            .filter(|poster| ServerKind::from_film_id(&poster.film_id) == kind)
+            .collect();
+        if group.is_empty() {
+            continue;
+        }
+        let poster_dir = poster_dir_in_for(kind, config_dir);
+        if fs::create_dir_all(&poster_dir).is_err() {
+            continue;
+        }
+        let mut saved: Vec<(String, String)> = Vec::new();
+        for poster in &group {
+            let file_name = poster_file_name(&poster.film_id);
+            if fs::write(poster_dir.join(&file_name), &poster.bytes).is_ok() {
+                saved.push((poster.film_id.clone(), file_name));
+            }
+        }
+        if saved.is_empty() {
+            continue;
+        }
+        let cache_path = cache_path_in_for(kind, config_dir);
+        if let Ok(Some(mut cache)) = read_cache(&cache_path) {
+            for (film_id, file_name) in &saved {
+                if let Some(film) = cache.films.iter_mut().find(|film| film.id == *film_id) {
+                    film.poster_file = Some(file_name.clone());
+                    film.img = PLACEHOLDER_IMAGE.to_owned();
+                }
+            }
+            let _ = write_json_atomic(&cache_path, &cache);
+        }
+        written.extend(saved.into_iter().map(|(film_id, _)| film_id));
+    }
+    written
+}
+
 fn runtime_lock(kind: ServerKind) -> &'static RwLock<Runtime> {
     match kind {
         ServerKind::Jellyfin => &RUNTIME,
@@ -156,6 +248,45 @@ pub fn token_for(kind: ServerKind) -> Option<String> {
     lock_read(kind).token.clone()
 }
 
+/// 播放进度上报所需的服务器上下文（服务器类型、地址、令牌、用户与远程条目 ID）。
+#[derive(Clone, Debug)]
+pub struct PlaybackTarget {
+    pub kind: ServerKind,
+    pub server_url: String,
+    pub token: String,
+    pub user_id: String,
+    pub item_id: String,
+}
+
+/// 取本地影片对应的媒体服务器会话信息；非 Jellyfin / Emby 影片或未连接时返回 None。
+pub fn playback_target(film_id: &str) -> Option<PlaybackTarget> {
+    let kind = if film_id.starts_with("emby-") {
+        ServerKind::Emby
+    } else if film_id.starts_with("jellyfin-") {
+        ServerKind::Jellyfin
+    } else {
+        return None;
+    };
+    let remote_id = film_id
+        .strip_prefix(&format!("{}-", kind.film_id_prefix()))?
+        .trim();
+    if remote_id.is_empty() {
+        return None;
+    }
+    let runtime = lock_read(kind);
+    if !runtime.prefs.is_configured() {
+        return None;
+    }
+    let token = runtime.token.clone()?;
+    Some(PlaybackTarget {
+        kind,
+        server_url: runtime.prefs.server_url.clone(),
+        token,
+        user_id: runtime.prefs.user_id.clone(),
+        item_id: remote_id.to_owned(),
+    })
+}
+
 /// 测试 / 恢复演示片库时清空运行时（不触碰磁盘；Jellyfin 与 Emby 一并清空）。
 pub fn reset_runtime() {
     reset_runtime_for(ServerKind::Jellyfin);
@@ -169,6 +300,8 @@ pub fn reset_runtime_for(kind: ServerKind) {
     guard.token = None;
     guard.status = JellyfinStatus::Unconfigured;
     guard.tree = None;
+    drop(guard);
+    clear_poster_urls_for(kind);
 }
 
 /// 当前 Jellyfin 片库的媒体库分类与文件夹树；旧缓存或未同步时为空。
@@ -743,6 +876,12 @@ pub struct CachedFilm {
     pub path: String,
     pub sub: String,
     pub poster_file: Option<String>,
+    /// 服务端海报地址，用于本地缓存缺失时按需补图。
+    #[serde(default)]
+    pub poster_url: Option<String>,
+    /// 服务端 `UserData` 中记录的续播位置（秒）。
+    #[serde(default)]
+    pub resume_position: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -832,6 +971,12 @@ fn remote_to_cached(
         .unwrap_or_else(|| "—".to_owned());
     CachedFilm {
         id: kind.film_id(&remote.id),
+        poster_url: remote
+            .poster_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned),
         cn: remote.name.clone(),
         en: remote.original_title.clone(),
         alt: format!("《{}》{} 电影封面", remote.name, kind.display_name()),
@@ -849,6 +994,7 @@ fn remote_to_cached(
         path: remote.stream_url.clone(),
         sub: format!("{} 直连 · 由内嵌 FFmpeg 解码", kind.display_name()),
         poster_file,
+        resume_position: remote.playback_position_secs,
     }
 }
 
@@ -869,7 +1015,11 @@ fn cached_to_film(cached: &CachedFilm) -> Film {
         director: leak(cached.director.clone()),
         genre: leak(cached.genre.clone()),
         duration: cached.duration,
-        progress: 0,
+        progress: if cached.duration > 0 {
+            cached.resume_position.min(cached.duration)
+        } else {
+            cached.resume_position
+        },
         res: leak(cached.res.clone()),
         spec: leak(cached.spec.clone()),
         audio: leak(cached.audio.clone()),
@@ -1050,6 +1200,7 @@ pub fn commit_outcome(config_dir: &Path, outcome: &FetchOutcome) -> InstalledLib
     }
     .normalized();
 
+    register_remote_poster_urls(kind, &outcome.films);
     // 海报：按远端影片 ID 匹配，解码成功才缓存与上传。
     let mut poster_by_remote_id: BTreeMap<&str, &DownloadedPoster> = BTreeMap::new();
     for poster in &outcome.posters {
@@ -1173,6 +1324,7 @@ pub fn commit_lazy_views(config_dir: &Path, outcome: &LazyConnectOutcome) -> Laz
             cache_films = cache.films;
         }
     }
+    register_remote_poster_urls(kind, &outcome.sample_films);
     for remote in &outcome.sample_films {
         let id = kind.film_id(&remote.id);
         if cache_films.iter().any(|film| film.id == id) {
@@ -1181,6 +1333,7 @@ pub fn commit_lazy_views(config_dir: &Path, outcome: &LazyConnectOutcome) -> Laz
         let index = cache_films.len();
         cache_films.push(remote_to_cached(kind, remote, index, None));
     }
+    register_cached_poster_urls(kind, &cache_films);
     let films: Vec<Film> = cache_films.iter().map(cached_to_film).collect();
     let tree = build_lazy_views_tree(&outcome.views);
     let cache = LibraryCache {
@@ -1260,6 +1413,7 @@ fn commit_children_inner(
         return Err("找不到要加载的文件夹".to_owned());
     }
 
+    register_remote_poster_urls(kind, &fetched.films);
     let mut poster_by_remote_id: BTreeMap<&str, &DownloadedPoster> = BTreeMap::new();
     for poster in &fetched.posters {
         poster_by_remote_id.insert(poster.film_id.as_str(), poster);
@@ -1295,6 +1449,14 @@ fn commit_children_inner(
             if poster_file.is_some() {
                 cache_films[index].poster_file = poster_file;
                 cache_films[index].img = PLACEHOLDER_IMAGE.to_owned();
+            }
+            if let Some(url) = remote
+                .poster_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+            {
+                cache_films[index].poster_url = Some(url.to_owned());
             }
             continue;
         }
@@ -1645,6 +1807,7 @@ fn prepare_startup_inner(
     let mut tree = LibraryTree::default();
     match read_cache(&cache_path_in_for(kind, config_dir)) {
         Ok(Some(cache)) if cache.prefs.server_url.trim() == prefs.server_url.trim() => {
+            register_cached_poster_urls(kind, &cache.films);
             films = cache.films.iter().map(cached_to_film).collect();
             tree = cache.tree;
             if decode_posters {
