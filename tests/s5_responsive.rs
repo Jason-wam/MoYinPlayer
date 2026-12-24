@@ -2,13 +2,13 @@
 
 use eframe::egui::epaint::{ClippedShape, Shape};
 use eframe::egui::{
-    Context, Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, RawInput,
-    Rect, TouchPhase, Vec2,
+    Context, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
+    RawInput, Rect, TouchPhase, Vec2,
 };
 
 use moban_player::assets::Assets;
 use moban_player::model::film::{format_clock, FILMS};
-use moban_player::model::playback::{PlaybackAction, PlaybackState, SideTab};
+use moban_player::model::playback::{PlaybackAction, PlaybackState, Popover, SideTab};
 use moban_player::{theme, ui};
 
 const DT: f64 = 1.0 / 60.0;
@@ -216,18 +216,6 @@ fn three_col_tab_center(w: f32, h: f32, index: usize) -> Pos2 {
     tab_center(geo.side, index)
 }
 
-fn narrow_side_top(scroll: f32) -> f32 {
-    12.0 + ui::center::narrow_height(936.0) + 12.0 - scroll
-}
-
-fn narrow_tab_center(scroll: f32, index: usize) -> Pos2 {
-    let side = Rect::from_min_size(
-        Pos2::new(12.0, narrow_side_top(scroll)),
-        Vec2::new(936.0, 640.5),
-    );
-    tab_center(side, index)
-}
-
 #[test]
 fn clicking_side_tabs_switches_queue_and_info_with_live_film_metadata() {
     let mut h = Harness::new(1440.0, 900.0);
@@ -236,8 +224,6 @@ fn clicking_side_tabs_switches_queue_and_info_with_live_film_metadata() {
     let texts = h.frame();
     assert!(has_text(&texts, "接下来播放"));
     assert!(has_text(&texts, "AUTO · ON"));
-    assert!(has_text(&texts, "本地片库"));
-    assert!(has_text(&texts, "1.2 TB / 2.0 TB"));
     assert!(has_text(&texts, "OFFLINE READY"));
     assert!(!has_text(&texts, "LOCAL FILE"));
     assert!(!has_text(&texts, "本地路径"));
@@ -278,7 +264,6 @@ fn clicking_side_tabs_switches_queue_and_info_with_live_film_metadata() {
     // 队列专属内容不再出现
     assert!(!has_text(&texts, "接下来播放"));
     assert!(!has_text(&texts, "AUTO · ON"));
-    assert!(!has_text(&texts, "1.2 TB / 2.0 TB"));
     assert!(!has_text(&texts, "OFFLINE READY"));
     // 信息页的所有文本都落在右栏面板内
     let side = ui::shell_geometry(h.size()).side;
@@ -322,7 +307,6 @@ fn clicking_side_tabs_switches_queue_and_info_with_live_film_metadata() {
     let texts = h.frame();
     assert!(has_text(&texts, "接下来播放"));
     assert!(has_text(&texts, "AUTO · ON"));
-    assert!(has_text(&texts, "本地片库"));
     assert!(has_text(&texts, "OFFLINE READY"));
     assert!(!has_text(&texts, "LOCAL FILE"));
     assert!(!has_text(&texts, "本地路径"));
@@ -411,244 +395,197 @@ fn compact_side_tabs_switch_and_queue_fits_window() {
 }
 
 #[test]
-fn narrow_single_column_hides_rail_and_file_meta_and_stacks_controls() {
+fn narrow_window_player_fills_window_with_bottom_bar_and_auto_hide() {
     let mut h = Harness::new(960.0, 640.0);
     let texts = h.frame();
 
-    // 左栏隐藏
-    assert!(!has_text(&texts, "导入文件夹"));
-    assert!(!has_text(&texts, "正在放映"));
-    assert!(!has_text(&texts, "全部影片"));
-    // 中栏保留核心信息（片名 / 状态 / 字幕 / 时间轴 / 控制条）
-    assert!(has_text(&texts, "雾港"));
-    assert!(has_text(&texts, "MIST HARBOR"));
+    // 小尺寸直接进入窗口播放器：左右栏、顶栏与片名区全部隐藏，画面占满整个窗口。
+    assert!(!has_text(&texts, "片库来源"));
+    assert!(!has_text(&texts, "接下来播放"));
+    assert!(!has_text(&texts, "片库来源"));
+    assert!(!has_text(&texts, "雾港"), "小尺寸全窗口画面不显示片名区");
+    assert!(!has_text(&texts, "MIST HARBOR"));
     assert!(has_text(&texts, "已暂停"));
     assert!(has_text(&texts, "别回头，灯还亮着。"));
-    assert!(
-        texts.iter().any(|text| text.starts_with("播放中")),
-        "队列当前项标签应与年份 / 时长合并为同一行"
-    );
     assert!(has_text(&texts, "1.0×"));
-    // 单栏折叠隐藏文件名（参考稿 .meta-strip .file{display:none}）
-    assert!(!has_text(&texts, "MistHarbor.2023.2160p.HDR.mkv"));
-    // 右栏排在下方：初始视口内不可见（面板从 y≈935 才开始）
-    let side_top = narrow_side_top(0.0);
-    assert!(side_top > 640.0);
-    for needle in ["接下来播放", "本片信息", "本地片库"] {
-        if let Some(rect) = h.find_text(|t| t == needle) {
-            assert!(rect.bottom() > 640.0, "{needle} 初始应在首屏下方: {rect:?}");
-        }
-    }
+    assert!(has_text(&texts, "68"));
 
-    // 三行控制条的排列：音量在上、播放控制居中、工具在下
-    let pages = |name: &str| h.find_text(|t| t == name).map(|r| r.center());
-    let volume_cy = 12.0 + ui::center::narrow_height(936.0) - 150.0 + 6.0 + 4.0 + 18.0;
-    if let Some(num) = pages("68") {
-        assert!(
-            (num.y - volume_cy).abs() <= 2.0,
-            "音量行中心应在 y={volume_cy}"
-        );
-    } else {
-        // "68" 是右侧音量数字
-        panic!("应显示音量数字 68");
-    }
-    if let Some(rate) = pages("1.0×") {
-        let tools_cy = 12.0 + ui::center::narrow_height(936.0) - 36.0 + 18.0;
-        assert!(
-            (rate.y - tools_cy).abs() <= 2.0,
-            "工具行中心应在 y={tools_cy}"
-        );
-        assert!((rate.x - 480.0).abs() < 120.0, "工具行应围绕中轴居中");
-    } else {
-        panic!("应显示倍速 1.0×");
-    }
-
-    // 滚轮滚动整页后，播放按钮进入视口并可点击
-    h.wheel(Pos2::new(6.0, 300.0), -500.0);
-    let scroll = h.state.page_scroll;
-    assert!(scroll > 400.0, "滚轮应滚动整页: {scroll}");
-    let transport_cy =
-        12.0 + ui::center::narrow_height(936.0) - 150.0 + 6.0 + 4.0 + 36.0 + 8.0 + 26.0;
-    let play_pos = Pos2::new(480.0, transport_cy - scroll);
+    // 控制面板改为悬浮底栏：音量、播放控制与工具位于同一行并贴近窗口底部。
+    let rate = h.find_text(|t| t == "1.0×").unwrap();
+    let volume = h.find_text(|t| t == "68").unwrap();
     assert!(
-        (0.0..640.0).contains(&play_pos.y),
-        "滚动后播放按钮应在视口内: {play_pos:?}"
+        (rate.center().x - 480.0).abs() < 460.0
+            && rate.center().y > 500.0
+            && rate.center().y < 620.0,
+        "倍速按钮应在贴近窗口底部的悬浮底栏内: {:?}",
+        rate.center()
     );
+    assert!(
+        (rate.center().y - volume.center().y).abs() <= 2.0,
+        "小尺寸窗口播放器控制条应为单行布局: rate={:?} volume={:?}",
+        rate.center(),
+        volume.center()
+    );
+    let subtitle = h.find_text(|t| t == "别回头，灯还亮着。").unwrap();
+    assert!(
+        subtitle.bottom() < rate.top() - 20.0,
+        "字幕应位于悬浮底栏上方而不是被遮挡: subtitle={:?} rate={:?}",
+        subtitle,
+        rate
+    );
+
+    // 点击悬浮底栏播放键直接开始播放，且不弹 Toast。
     h.state.toast = None;
-    h.click(play_pos);
-    assert!(h.state.playing, "单栏控制条的居中播放按钮应可点击");
-    assert_eq!(h.toast(), None, "开始 / 继续播放不应弹 Toast");
+    h.click(Pos2::new(480.0, volume.center().y));
+    assert!(h.state.playing, "悬浮底栏中的播放键应可点击");
+    assert_eq!(h.toast(), None, "开始播放不应弹 Toast");
 
-    // 工具行（单列第三行）同样可用：点击字幕按钮切换字幕
-    let rate_rect = h.find_text(|t| t == "1.0×").unwrap();
-    let tools_cy = 12.0 + ui::center::narrow_height(936.0) - 36.0 + 18.0;
-    let rate_w = 18.0 + rate_rect.width();
-    let sub_x = rate_rect.center().x - rate_w * 0.5 - 64.0 + 15.0;
-    let subtitle_pos = Pos2::new(sub_x, tools_cy - scroll);
+    // 播放中鼠标移出控制面板并静止：控制层自动隐藏，画面与字幕继续显示。
+    h.run(vec![Event::PointerMoved(Pos2::new(120.0, 120.0))], DT);
+    for _ in 0..170 {
+        h.run(Vec::new(), DT);
+    }
+    let texts = h.frame();
+    assert!(!has_text(&texts, "1.0×"), "播放中鼠标静止后应隐藏悬浮控制");
     assert!(
-        (0.0..640.0).contains(&subtitle_pos.y),
-        "滚动后工具行应在视口内: {subtitle_pos:?}"
+        has_text(&texts, "别回头，灯还亮着。"),
+        "隐藏控制不应影响画面与字幕"
     );
-    let before = h.state.subtitles;
-    h.click(subtitle_pos);
-    assert_eq!(h.state.subtitles, !before, "单栏工具行字幕按钮应可点击");
-    assert_eq!(h.toast(), Some("字幕已关闭"));
+
+    // 再次移动鼠标，控制层重新出现。
+    h.run(vec![Event::PointerMoved(Pos2::new(160.0, 120.0))], DT);
+    let texts = h.texts();
+    assert!(has_text(&texts, "1.0×"), "移动鼠标后悬浮控制应重新显示");
+
+    // 点击画面暂停后鼠标保持静止，控制栏同样自动隐藏；再次移动鼠标重新显示。
+    h.click(Pos2::new(80.0, 80.0));
+    assert!(!h.state.playing);
+    for _ in 0..170 {
+        h.run(Vec::new(), DT);
+    }
+    let texts = h.frame();
+    assert!(
+        !has_text(&texts, "1.0×"),
+        "暂停时鼠标静止，悬浮底栏也应自动隐藏"
+    );
+    h.run(vec![Event::PointerMoved(Pos2::new(160.0, 120.0))], DT);
+    let texts = h.texts();
+    assert!(
+        has_text(&texts, "1.0×"),
+        "暂停状态移动鼠标后悬浮底栏应重新显示"
+    );
 }
 
 #[test]
-fn narrow_wheel_scrolls_page_then_queue_scrolls_inside_420_viewport() {
+fn fullscreen_controls_hide_when_pointer_idle_and_reappear_on_move() {
+    let mut h = Harness::new(1440.0, 900.0);
+    h.state.immersive = true;
+    let texts = h.frame();
+    assert!(has_text(&texts, "1.0×"), "进入全屏时控制栏应可见");
+
+    h.run(vec![Event::PointerMoved(Pos2::new(300.0, 240.0))], DT);
+    for _ in 0..170 {
+        h.run(Vec::new(), DT);
+    }
+    let texts = h.frame();
+    assert!(!has_text(&texts, "1.0×"), "全屏播放时鼠标静止应隐藏控制栏");
+    assert!(
+        has_text(&texts, "别回头，灯还亮着。"),
+        "隐藏控制栏不应影响全屏画面与字幕"
+    );
+
+    h.run(vec![Event::PointerMoved(Pos2::new(320.0, 220.0))], DT);
+    let texts = h.texts();
+    assert!(
+        has_text(&texts, "1.0×"),
+        "全屏状态下移动鼠标应重新显示控制栏"
+    );
+}
+
+#[test]
+fn narrow_window_player_ignores_page_scroll_and_hides_queue() {
     let mut h = Harness::new(960.0, 640.0);
-    assert_eq!(h.state.page_scroll, 0.0);
-
-    // 指针在中栏空处向下滚：滚到底
-    h.wheel(Pos2::new(6.0, 300.0), -2000.0);
+    h.wheel(Pos2::new(480.0, 200.0), -600.0);
     for _ in 0..2 {
         h.frame();
     }
-    let max_scroll = h.state.page_scroll;
-    assert!(max_scroll > 800.0, "整页应能滚动到下方右栏: {max_scroll}");
-
-    // 滚到底时右栏面板基本完整进入视口：队列标签页标题可见
+    assert_eq!(h.state.page_scroll, 0.0, "小尺寸全窗口不再整页滚动");
+    assert_eq!(h.state.queue_scroll, 0.0);
     let texts = h.frame();
-    assert!(has_text(&texts, "接下来播放"));
-    assert!(has_text(&texts, "本地片库"));
-    assert!(has_text(&texts, "OFFLINE READY"));
-    let side_top = narrow_side_top(max_scroll);
-    assert!(side_top < 0.0 && side_top > -40.0, "底部对齐: {side_top}");
-    let header = h.find_text(|t| t == "接下来播放").unwrap();
-    assert!(
-        header.top() >= 0.0 && header.bottom() <= 640.0,
-        "队列标题应在视口内"
-    );
-
-    // 队列限高 420：第 8 行在内部滚动前不绘制
-    assert!(
-        h.find_text(|t| t == "末场电影").is_none(),
-        "队列限高 420 时第 8 行一开始应在滚动区外"
-    );
-    // 鼠标落在队列可视区（视口 y ≈ 84..505）内滚动：只滚队列，不滚整页
-    let page_before = h.state.page_scroll;
-    h.wheel(Pos2::new(480.0, 200.0), -300.0);
-    for _ in 0..2 {
-        h.frame();
-    }
-    let rows_8 = ui::side::queue_rows_height(8);
-    let queue_max_scroll = rows_8 - ui::side::QUEUE_MAX_H;
-    assert!(h.state.queue_scroll > 0.0, "队列应在 420 高度内滚动");
-    assert!(
-        h.state.queue_scroll <= queue_max_scroll + 0.01,
-        "队列最大滚动量 = {rows_8} - 420 = {queue_max_scroll}: {}",
-        h.state.queue_scroll
-    );
-    assert_eq!(h.state.page_scroll, page_before, "滚队列不应带动整页");
-    let texts = h.frame();
-    assert!(
-        has_text(&texts, "末场电影"),
-        "滚到底后第 8 行应进入队列视口"
-    );
-
-    // 点容量卡区域不应误触滚出视口的队列行
-    let current_before = h.state.current;
-    let card_y = side_top + 97.0 + 420.0 + 12.0 + 38.0;
-    assert!((0.0..640.0).contains(&card_y));
-    h.click(Pos2::new(480.0, card_y));
-    assert_eq!(h.state.current, current_before, "点击容量卡不应切换影片");
-    let changed = h
-        .toast()
-        .map(|t| t.starts_with("正在播放《"))
-        .unwrap_or(false);
-    assert!(!changed);
-
-    // 指针在队列之外（容量卡区域）向上滚：整页滚回上方
-    let page_bottom = h.state.page_scroll;
-    h.wheel(Pos2::new(480.0, card_y), 400.0);
-    for _ in 0..2 {
-        h.frame();
-    }
-    assert!(
-        h.state.page_scroll < page_bottom,
-        "队列区域外的滚轮应滚动整页"
-    );
+    assert!(!has_text(&texts, "接下来播放"));
+    assert!(!has_text(&texts, "本片信息"));
+    assert!(has_text(&texts, "1.0×"));
 }
 
 #[test]
-fn narrow_side_tabs_switch_and_scroll_clamps_after_content_shrinks() {
-    let mut h = Harness::new(960.0, 640.0);
-    // 请求超出范围的滚动量：下一帧应被夹到最大滚动量
-    h.state.apply(PlaybackAction::SetPageScroll(5000.0), 10.0);
-    h.frame();
-    h.frame();
-    let queue_scroll = h.state.page_scroll;
-    assert!(
-        queue_scroll > 800.0 && queue_scroll < 1400.0,
-        "{queue_scroll}"
-    );
+fn window_fill_toggle_enters_full_window_player_and_esc_exits() {
+    // 模型语义：普通窗口切换全窗口，再切换退出；Toast 提示进入 / 退出。
+    let mut state = PlaybackState::default();
+    state.apply(PlaybackAction::ToggleWindowFill, 1.0);
+    assert!(state.window_fill);
+    assert_eq!(state.active_toast(1.0).unwrap().message, "已进入全窗口播放");
+    state.apply(PlaybackAction::ToggleWindowFill, 1.1);
+    assert!(!state.window_fill);
+    assert_eq!(state.active_toast(1.1).unwrap().message, "已退出全窗口播放");
 
-    // 点「本片信息」标签页（滚到底时标签栏仍在视口内）
-    let info_tab = narrow_tab_center(queue_scroll, 1);
-    assert!(
-        (0.0..640.0).contains(&info_tab.y),
-        "标签应在视口内: {info_tab:?}"
-    );
-    h.click(info_tab);
-    h.frame();
-    h.frame();
-    assert_eq!(h.state.side_tab, SideTab::Info);
+    // 从系统全屏切到「全窗口」：退出沉浸并进入窗口播放器。
+    state.apply(PlaybackAction::ToggleImmersive, 1.2);
+    assert!(state.immersive);
+    state.apply(PlaybackAction::ToggleWindowFill, 1.3);
+    assert!(!state.immersive && state.window_fill);
+    assert_eq!(state.active_toast(1.3).unwrap().message, "已进入全窗口播放");
+
+    // 宽屏主界面：点击全屏按钮左侧新增的「全窗口」按钮进入同一套播放器布局。
+    let mut h = Harness::new(1440.0, 900.0);
+    h.click(Pos2::new(1054.0, 856.0));
+    assert!(h.state.window_fill);
+    assert!(!h.state.immersive);
+    assert_eq!(h.toast(), Some("已进入全窗口播放"));
     let texts = h.frame();
-    assert!(has_text(&texts, "LOCAL FILE"));
-    assert!(has_text(&texts, "导演"));
-    assert!(has_text(&texts, "林知远"));
-    assert!(has_text(&texts, "本地路径"));
-    assert!(has_text(
-        &texts,
-        "/Volumes/Film/MistHarbor.2023.2160p.HDR.mkv"
-    ));
-    assert!(has_text(&texts, INFO_NOTE_REAL));
-    assert!(!has_text(&texts, "OFFLINE READY"));
-    let info_scroll = h.state.page_scroll;
-    assert!(
-        info_scroll < queue_scroll,
-        "信息页更矮，滚动量应收紧: {info_scroll} < {queue_scroll}"
-    );
+    assert!(!has_text(&texts, "片库来源"));
+    assert!(!has_text(&texts, "接下来播放"));
+    assert!(!has_text(&texts, "雾港"));
+    assert!(has_text(&texts, "已暂停"));
+    assert!(has_text(&texts, "1.0×"));
 
-    // 信息页内容全部在右栏面板内，无横向溢出
-    let side_top = narrow_side_top(info_scroll);
-    let note = h.find_text(|t| t == INFO_NOTE_REAL).unwrap();
-    assert!(
-        note.bottom() <= side_top + 640.5 + 1.0,
-        "说明文字未溢出面板"
+    // Esc 退出全窗口并恢复三栏布局。
+    h.state.toast = None;
+    h.run(
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        DT,
     );
-    assert!(note.left() >= 12.0 && note.right() <= 960.0 - 12.0);
-
-    // 切回「放映队列」：队列内容恢复
-    let queue_tab = narrow_tab_center(info_scroll, 0);
-    h.click(queue_tab);
     h.frame();
-    assert_eq!(h.state.side_tab, SideTab::Queue);
+    assert!(!h.state.window_fill);
     let texts = h.frame();
+    assert!(has_text(&texts, "片库来源"));
     assert!(has_text(&texts, "接下来播放"));
-    assert!(has_text(&texts, "本地片库"));
 }
 
 #[test]
-fn breakpoint_1080_is_single_column_and_1081_keeps_three_columns() {
-    // 1080：单栏折叠
+fn breakpoint_1080_is_window_player_and_1081_keeps_three_columns() {
+    // 1080：直接进入小尺寸全窗口播放器
     let mut narrow = Harness::new(1080.0, 700.0);
     let texts = narrow.frame();
-    assert!(!has_text(&texts, "导入文件夹"), "1080 宽度应隐藏左栏");
-    assert!(has_text(&texts, "雾港"));
-    assert!(
-        !has_text(&texts, "MistHarbor.2023.2160p.HDR.mkv"),
-        "隐藏文件名"
-    );
+    assert!(!has_text(&texts, "片库来源"), "1080 宽度应隐藏左栏");
+    assert!(!has_text(&texts, "雾港"), "小尺寸不显示片名区");
+    assert!(!has_text(&texts, "接下来播放"), "小尺寸不显示右栏");
+    assert!(has_text(&texts, "已暂停"));
+    assert!(has_text(&texts, "别回头，灯还亮着。"));
+    assert!(has_text(&texts, "1.0×"));
 
     // 1081：三栏紧凑布局
     let mut compact = Harness::new(1081.0, 700.0);
     let texts = compact.frame();
-    assert!(has_text(&texts, "导入文件夹"), "1081 宽度保留左栏");
+    assert!(has_text(&texts, "片库来源"), "1081 宽度保留左栏");
     assert!(has_text(&texts, "正在放映"));
     assert!(has_text(&texts, "接下来播放"), "右栏在右侧且首屏可见");
-    assert!(has_text(&texts, "MistHarbor.2023.2160p.HDR.mkv"));
+    assert!(!has_text(&texts, "MistHarbor.2023.2160p.HDR.mkv"));
     // 三栏下滚轮不产生整页滚动
     compact.wheel(Pos2::new(400.0, 300.0), -400.0);
     assert_eq!(compact.state.page_scroll, 0.0);
@@ -659,34 +596,44 @@ fn breakpoint_1080_is_single_column_and_1081_keeps_three_columns() {
 }
 
 #[test]
-fn narrow_1024_window_keeps_main_controls_reachable() {
+fn narrow_1024_window_player_controls_are_reachable_and_popover_fits() {
     let mut h = Harness::new(1024.0, 768.0);
     let texts = h.frame();
-    assert!(!has_text(&texts, "导入文件夹"));
-    assert!(has_text(&texts, "雾港"));
+    assert!(!has_text(&texts, "片库来源"));
+    assert!(!has_text(&texts, "雾港"));
+    assert!(has_text(&texts, "已暂停"));
+    assert!(has_text(&texts, "别回头，灯还亮着。"));
+    assert!(has_text(&texts, "1.0×"));
+    assert!(has_text(&texts, "68"));
 
-    // 滚轮整页向下，右栏出现在下方且无横向溢出
-    h.wheel(Pos2::new(8.0, 400.0), -1200.0);
-    for _ in 0..2 {
-        h.frame();
-    }
-    assert!(h.state.page_scroll > 0.0);
+    // 工具按钮可点击：倍速切换并提示。
+    let rate = h.find_text(|t| t == "1.0×").unwrap();
+    h.state.toast = None;
+    h.click(rate.center());
+    assert_eq!(h.state.rate_index, 1);
+    assert_eq!(h.toast(), Some("播放速度 1.25×"));
+
+    // 画面点击切换播放 / 暂停，不弹 Toast。
+    h.state.toast = None;
+    h.click(Pos2::new(60.0, 60.0));
+    assert!(h.state.playing);
+    assert_eq!(h.toast(), None);
+    h.click(Pos2::new(60.0, 60.0));
+    assert!(!h.state.playing);
+
+    // 浮层贴在悬浮底栏上方且完整可见，不越出 1024×768 窗口。
+    h.state.popover = Some(Popover::Settings);
     let texts = h.frame();
-    assert!(has_text(&texts, "接下来播放"));
-    for needle in ["接下来播放", "本地片库", "OFFLINE READY"] {
+    assert!(has_text(&texts, "播放设置"));
+    for needle in ["播放设置", "硬件解码", "画面缩放"] {
         let rect = h.find_text(|t| t == needle).unwrap();
         assert!(
-            rect.left() >= 12.0 && rect.right() <= 1024.0 - 12.0 + 1.0,
-            "{needle} 不应横向溢出: {rect:?}"
+            rect.left() >= 12.0
+                && rect.right() <= 1024.0 - 12.0
+                && rect.top() >= 12.0
+                && rect.bottom() <= 768.0 - 12.0,
+            "{needle} 应完整落在窗口边界内: {rect:?}"
         );
-    }
-    // 1024 宽度下 tab 点击切换到信息页
-    let side_top = 12.0 + ui::center::narrow_height(1000.0) + 12.0 - h.state.page_scroll;
-    let side = Rect::from_min_size(Pos2::new(12.0, side_top), Vec2::new(1000.0, 640.5));
-    let tab = tab_center(side, 1);
-    if (0.0..768.0).contains(&tab.y) {
-        h.click(tab);
-        assert_eq!(h.state.side_tab, SideTab::Info);
     }
 }
 

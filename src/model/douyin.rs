@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::film::{Chapter, Film};
 use super::jellyfin;
+use super::text::normalize_display_text;
 use crate::media::bilibili::year_from_unix;
 use crate::media::douyin::{
     cover_key, DouyinAccount, DouyinPlayUrl, DouyinSource, DownloadedDouyinCover, RemoteDouyinVideo,
@@ -260,8 +261,12 @@ pub fn store_collection(owner_aweme_id: &str, title: &str, videos: &[RemoteDouyi
         return;
     }
     let title = title.trim();
+    let source = match super::plugin::active() {
+        super::plugin::SourceId::DouyinJingxuan => super::plugin::SourceId::DouyinJingxuan,
+        _ => super::plugin::SourceId::Douyin,
+    };
     let view = super::collection::CollectionView {
-        source: super::plugin::SourceId::Douyin,
+        source,
         title: if title.is_empty() {
             "视频合集".to_owned()
         } else {
@@ -382,17 +387,31 @@ pub fn remote_to_film(video: &RemoteDouyinVideo) -> Film {
             format!("抖音 · 观看历史 · {}", video.author),
         ),
         DouyinSource::Collection => ("收藏".to_owned(), format!("抖音 · 收藏 · {}", video.author)),
-        DouyinSource::Mix { name } => (
-            format!("合集 · {name}"),
-            format!("抖音 · 合集「{name}」 · {}", video.author),
+        DouyinSource::Mix { name } => {
+            let brand = if super::plugin::active() == super::plugin::SourceId::DouyinJingxuan {
+                "抖音精选"
+            } else {
+                "抖音"
+            };
+            (
+                format!("合集 · {name}"),
+                format!("{brand} · 合集「{name}」 · {}", video.author),
+            )
+        }
+        DouyinSource::Jingxuan { category } => (
+            category.clone(),
+            format!("抖音精选 · {category} · {}", video.author),
         ),
     };
     Film {
         id: leak(film_id_for(&video.aweme_id)),
-        cn: leak(video.title.clone()),
+        cn: leak(normalize_display_text(&video.title)),
         en: "",
         img: PLACEHOLDER_IMAGE,
-        alt: leak(format!("《{}》抖音视频封面", video.title)),
+        alt: leak(format!(
+            "《{}》抖音视频封面",
+            normalize_display_text(&video.title)
+        )),
         year: year_from_unix(video.pubdate),
         director: leak(video.author.clone()),
         genre: leak(genre),

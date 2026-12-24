@@ -282,7 +282,7 @@ fn douyin_film_mapping_and_play_cache() {
 fn douyin_plugin_defaults_and_demo_library() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = reset_world();
-    assert_eq!(SourceId::ALL.len(), 6);
+    assert_eq!(SourceId::ALL.len(), 8);
     assert_eq!(SourceId::Douyin.name(), "抖音");
     assert_eq!(SourceId::Douyin.action_label(), "填写 Cookie");
     assert!(plugin::is_enabled(SourceId::Douyin));
@@ -667,4 +667,219 @@ fn douyin_overlay_switches_tabs_and_search_placeholder() {
     let texts = h.frame();
     assert!(has_text(&texts, "抖音全站搜索「猫」"));
     assert!(has_text(&texts, "正在搜索抖音视频…"));
+}
+
+#[test]
+fn jingxuan_plugin_defaults_are_independent_from_douyin() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = reset_world();
+    assert_eq!(SourceId::DouyinJingxuan.name(), "抖音精选");
+    assert_eq!(SourceId::DouyinJingxuan.action_label(), "填写 Cookie");
+    assert_eq!(SourceId::DouyinJingxuan.stage(), "内置");
+    assert!(SourceId::ALL.contains(&SourceId::DouyinJingxuan));
+    assert_eq!(SourceId::ALL.len(), 8);
+    assert!(plugin::set_active(SourceId::DouyinJingxuan));
+    assert_eq!(
+        film::library().len(),
+        2,
+        "未登录时显示 2 条抖音精选演示条目"
+    );
+    assert!(film::library()
+        .iter()
+        .all(|film| film.id.starts_with("douyin-jingxuan-demo-")));
+    assert!(!film::using_real_library());
+    assert_eq!(
+        plugin::status_short(SourceId::DouyinJingxuan),
+        plugin::status_short(SourceId::Douyin)
+    );
+    let _ = plugin::set_active(SourceId::Local);
+}
+
+#[test]
+fn jingxuan_browse_uses_category_tag_and_paginates() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = reset_world();
+    assert!(plugin::set_active(SourceId::DouyinJingxuan));
+    let mut state = PlaybackState::default();
+    state.apply(
+        PlaybackAction::OpenLibrary {
+            category: LibraryCategory::All,
+            title: "全部影片",
+        },
+        1.0,
+    );
+    assert!(state.library.douyin_jingxuan_mode());
+    assert!(state.library.douyin.jingxuan_mode);
+
+    let (req, append) = state
+        .library
+        .douyin
+        .next_request("")
+        .expect("应请求精选第一页");
+    assert_eq!(
+        req,
+        DouyinFeedRequest::Jingxuan {
+            tag_id: "0".to_owned(),
+            page: 1
+        }
+    );
+    assert!(!append);
+    state.library.douyin.mark_loading(&req);
+    state.library.douyin.commit_page(
+        &req,
+        &page(
+            vec![
+                video(
+                    "jx-1",
+                    "精选视频一",
+                    DouyinSource::Jingxuan {
+                        category: "全部".to_owned(),
+                    },
+                ),
+                video(
+                    "jx-2",
+                    "精选视频二",
+                    DouyinSource::Jingxuan {
+                        category: "全部".to_owned(),
+                    },
+                ),
+            ],
+            true,
+            Some("2"),
+        ),
+    );
+    let first_entries = state.library.entries();
+    let first_films: Vec<_> = first_entries
+        .iter()
+        .filter_map(|entry| match entry {
+            LibraryEntry::Film(film) => Some(*film),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(first_films.len(), 2);
+    assert_eq!(state.library.douyin_summary().as_deref(), Some("2 部"));
+    assert!(first_films
+        .iter()
+        .all(|film| film.sub.starts_with("抖音精选 · 全部 · ")));
+
+    state.library.douyin.request_more();
+    let (req2, append2) = state
+        .library
+        .douyin
+        .next_request("")
+        .expect("应请求精选第二页");
+    assert_eq!(
+        req2,
+        DouyinFeedRequest::Jingxuan {
+            tag_id: "0".to_owned(),
+            page: 2
+        }
+    );
+    assert!(append2);
+    state.library.douyin.mark_loading(&req2);
+    state.library.douyin.commit_page(
+        &req2,
+        &page(
+            vec![video(
+                "jx-3",
+                "精选视频三",
+                DouyinSource::Jingxuan {
+                    category: "全部".to_owned(),
+                },
+            )],
+            false,
+            None,
+        ),
+    );
+    let second_entries = state.library.entries();
+    let second_films = second_entries
+        .iter()
+        .filter(|entry| matches!(entry, LibraryEntry::Film(_)))
+        .count();
+    assert_eq!(second_films, 3);
+    assert_eq!(state.library.douyin_summary().as_deref(), Some("3 部"));
+
+    // 切换到「知识」分类：标签 ID 变化，列表重置并从第一页开始
+    let knowledge = moban_player::media::douyin::JINGXUAN_CATEGORIES
+        .iter()
+        .position(|c| c.label == "知识")
+        .expect("应包含知识分类");
+    state.apply(PlaybackAction::SetDouyinJingxuanCategory(knowledge), 2.0);
+    assert!(state.library.douyin.jingxuan.items.is_empty());
+    assert_eq!(state.library.douyin.jingxuan_category().tag_id, "300213");
+    let (req3, append3) = state
+        .library
+        .douyin
+        .next_request("")
+        .expect("应请求知识分类第一页");
+    assert_eq!(
+        req3,
+        DouyinFeedRequest::Jingxuan {
+            tag_id: "300213".to_owned(),
+            page: 1
+        }
+    );
+    assert!(!append3);
+    let _ = plugin::set_active(SourceId::Local);
+}
+
+#[test]
+fn jingxuan_overlay_renders_categories_and_entries() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = reset_world();
+    assert!(plugin::set_active(SourceId::DouyinJingxuan));
+    let mut state = PlaybackState::default();
+    state.apply(
+        PlaybackAction::OpenLibrary {
+            category: LibraryCategory::All,
+            title: "全部影片",
+        },
+        1.0,
+    );
+    let (req, _) = state
+        .library
+        .douyin
+        .next_request("")
+        .expect("应请求精选第一页");
+    state.library.douyin.mark_loading(&req);
+    state.library.douyin.commit_page(
+        &req,
+        &page(
+            vec![video(
+                "jx-ui-1",
+                "精选界面视频",
+                DouyinSource::Jingxuan {
+                    category: "全部".to_owned(),
+                },
+            )],
+            false,
+            None,
+        ),
+    );
+    let mut h = Harness::new_with(state);
+    let texts = h.frame();
+    assert!(
+        has_text(&texts, "抖音精选 · 全部"),
+        "frame texts: {texts:?}"
+    );
+    assert!(has_text(&texts, "精选界面视频"), "frame texts: {texts:?}");
+    assert!(has_text(&texts, "公开课"));
+    assert!(has_text(&texts, "知识"));
+    assert!(has_text(&texts, "1 部"));
+
+    // 宽屏左栏点击「知识」切换分类并清空列表
+    let sidebar = Rect::from_min_max(Pos2::new(78.0, 104.0), Pos2::new(240.0, 818.0));
+    h.click_text_in(|t| t == "知识", sidebar);
+    let texts = h.frame();
+    let knowledge = moban_player::media::douyin::JINGXUAN_CATEGORIES
+        .iter()
+        .position(|c| c.label == "知识")
+        .unwrap();
+    assert_eq!(h.state.library.douyin.jingxuan_category_index, knowledge);
+    assert!(h.state.library.douyin.jingxuan.items.is_empty());
+    assert!(
+        has_text(&texts, "抖音精选 · 知识") || texts.iter().any(|t| t.contains("知识")),
+        "frame texts: {texts:?}"
+    );
+    let _ = plugin::set_active(SourceId::Local);
 }

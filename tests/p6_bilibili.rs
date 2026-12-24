@@ -846,12 +846,24 @@ mod ui_smoke {
         assert!(has(&texts, "BV1ANIME"));
         assert!(has(&texts, "分区 · 动画 · 1 部"));
 
-        // 搜索：输入后题头切到全站搜索，提交结果后展示清洗后的标题
+        // 搜索：输入关键词不自动搜索，回车 / 点击搜索后才切到全站搜索并请求
         h.state
             .apply(PlaybackAction::SetLibraryQuery("三体".to_owned()), h.time);
         let texts = h.frame();
-        assert!(has(&texts, "B 站全站搜索「三体」"));
-        assert!(has(&texts, "正在搜索 B 站视频…"));
+        assert!(!h.state.library.search_submitted);
+        assert!(
+            texts.iter().any(|text| text.contains("按 Enter 搜索")),
+            "未提交时应提示回车搜索：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("输入关键词后按 Enter 或点击搜索")),
+            "未提交时应提示搜索方式：{texts:?}"
+        );
+        h.state
+            .apply(PlaybackAction::SubmitLibrarySearch, h.time);
+        let texts = h.frame();
+        assert!(has(&texts, "B 站全站搜索「三体」"), "{texts:?}");
+        assert!(has(&texts, "正在搜索 B 站视频…"), "{texts:?}");
         let (req, _) = h.state.library.bili.next_request("三体").unwrap();
         assert_eq!(
             req,

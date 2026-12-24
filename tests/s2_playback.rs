@@ -416,7 +416,6 @@ fn transport_step_buttons_switch_films_and_update_all_texts() {
     assert!(!h.state.playing);
     let texts = h.frame();
     assert!(has_text(&texts, "夜航"));
-    assert!(has_text(&texts, "NIGHT FLIGHT"));
     assert!(has_text(&texts, "本地典藏 · NO. 02"));
     assert!(has_text(&texts, "2019"));
     assert!(has_text(&texts, "导演 周牧"));
@@ -452,7 +451,6 @@ fn queue_row_click_autoplays_and_replaces_environs() {
     assert!((h.state.position - FILMS[2].progress as f64).abs() < 0.2);
     let texts = h.frame();
     assert!(has_text(&texts, "盐湖"));
-    assert!(has_text(&texts, "SALT FLAT"));
     assert!(has_text(&texts, "本地典藏 · NO. 03"));
     assert!(
         !has_text(&texts, "4K HDR") && !has_text(&texts, "5.1"),
@@ -539,8 +537,8 @@ fn subtitle_toggle_hides_caption_after_fade() {
     let texts = h.frame();
     assert!(has_text(&texts, "别回头，灯还亮着。"));
 
-    // 字幕按钮（非紧凑布局）：位于工具区最左，约 x 888, y 781
-    h.click(Pos2::new(888.0, 856.0));
+    // 字幕按钮（非紧凑布局）：位于工具区最左，约 x 850, y 856
+    h.click(Pos2::new(850.0, 856.0));
     assert!(!h.state.subtitles);
     // 等淡出动画结束（0.25s）
     for _ in 0..20 {
@@ -552,7 +550,7 @@ fn subtitle_toggle_hides_caption_after_fade() {
         "关闭字幕后字幕应消失"
     );
 
-    h.click(Pos2::new(888.0, 856.0));
+    h.click(Pos2::new(850.0, 856.0));
     assert!(h.state.subtitles);
     for _ in 0..20 {
         h.frame_with(Vec::new(), 1.0 / 60.0);
@@ -564,7 +562,7 @@ fn subtitle_toggle_hides_caption_after_fade() {
 #[test]
 fn rate_button_cycles_and_displays_value() {
     let mut h = Harness::new();
-    // 倍速按钮约 x 1011, y 781
+    // 倍速按钮约 x 973, y 856
     for (expected_state, expected_text) in [
         (1.25, "1.25×"),
         (1.5, "1.5×"),
@@ -572,7 +570,7 @@ fn rate_button_cycles_and_displays_value() {
         (0.75, "0.75×"),
         (1.0, "1.0×"),
     ] {
-        h.click(Pos2::new(1011.0, 856.0));
+        h.click(Pos2::new(973.0, 856.0));
         assert_eq!(h.state.rate(), expected_state);
         let texts = h.frame();
         assert!(

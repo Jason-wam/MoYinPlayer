@@ -1,10 +1,9 @@
-//! 右栏：放映队列 / 本片信息标签页、本地片库容量卡与离线状态页脚。
+//! 右栏：放映队列 / 本片信息标签页与离线状态页脚。
 
 use std::sync::Arc;
 
 use eframe::egui::{CornerRadius, Galley, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
-use crate::icons::Icon;
 use crate::model::film::{self, format_clock, format_duration};
 use crate::model::playback::{PlaybackAction, PlaybackState, SideTab};
 use crate::model::plugin::{self, SourceId};
@@ -31,9 +30,7 @@ const HEAD_TOP_GAP: f32 = 14.0;
 const HEAD_H: f32 = 18.0;
 const HEAD_BOTTOM_GAP: f32 = 8.0;
 
-const DRIVE_MARGIN_TOP: f32 = 12.0;
-const DRIVE_H: f32 = 76.5;
-const DRIVE_MARGIN_BOTTOM: f32 = 8.0;
+const FOOT_MARGIN_TOP: f32 = 12.0;
 const FOOT_H: f32 = 16.0;
 
 const INFO_GRID_PAD_Y: f32 = 2.0;
@@ -80,15 +77,6 @@ fn foot_rect(rect: Rect) -> Rect {
     )
 }
 
-fn drive_card_rect(rect: Rect) -> Rect {
-    let ix = inner_x(rect);
-    let foot = foot_rect(rect);
-    Rect::from_min_size(
-        Pos2::new(ix + 2.0, foot.top() - DRIVE_MARGIN_BOTTOM - DRIVE_H),
-        Vec2::new(inner_w(rect) - 4.0, DRIVE_H),
-    )
-}
-
 /// 队列列表的可视区域（超出部分裁切并可滚动）。
 pub fn queue_viewport(rect: Rect, flow: bool, queue_count: usize) -> Rect {
     let ix = inner_x(rect);
@@ -97,7 +85,7 @@ pub fn queue_viewport(rect: Rect, flow: bool, queue_count: usize) -> Rect {
     let height = if flow {
         queue_rows_height(queue_count).min(QUEUE_MAX_H)
     } else {
-        (drive_card_rect(rect).top() - DRIVE_MARGIN_TOP - top).max(0.0)
+        (foot_rect(rect).top() - FOOT_MARGIN_TOP - top).max(0.0)
     };
     Rect::from_min_size(Pos2::new(ix, top), Vec2::new(iw, height))
 }
@@ -113,9 +101,7 @@ pub fn natural_height(painter: &Painter, state: &PlaybackState, width: f32) -> f
     match state.side_tab {
         SideTab::Queue => {
             base + queue_rows_height(state.queue_count()).min(QUEUE_MAX_H)
-                + DRIVE_MARGIN_TOP
-                + DRIVE_H
-                + DRIVE_MARGIN_BOTTOM
+                + FOOT_MARGIN_TOP
                 + FOOT_H
                 + INNER_BOTTOM_PAD
         }
@@ -264,7 +250,7 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
         }
         let active = film_index == v.state.current;
         let (hover, clicked) = v.click(("queue-item", film_index), row);
-        // 只有指针确实在队列可视区域内时才接受点击，避免点到下方容量卡时误触滚出视口的行。
+        // 只有指针确实在队列可视区域内时才接受点击，避免点到下方页脚时误触滚出视口的行。
         if clicked && pointer.is_some_and(|pos| viewport.contains(pos)) {
             v.push(PlaybackAction::SelectFilm {
                 index: film_index,
@@ -303,7 +289,7 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
             theme::rgb(0x09, 0x0F, 0x14),
         );
         let tex = v.assets.film_for(film);
-        draw::image(v.ui, tex, thumb_rect, thumb_radius);
+        draw::image_cover_texture(v.ui, v.assets, tex, thumb_rect, thumb_radius);
         let p = v.painter();
         p.rect_stroke(
             thumb_rect,
@@ -317,19 +303,29 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
         let info_right = row.right() - 10.0;
         let info_w = (info_right - info_left).max(10.0);
         let title_color = if active { theme::INK } else { theme::INK_2 };
-        let title_g =
-            draw::layout_elided(&p, film.cn, theme::medium(13.5), title_color, 0.0, info_w);
-        let block_top = row.top() + 12.0;
+        let title_g = draw::layout_two_line(
+            &p,
+            film.cn,
+            theme::medium(crate::ui::MEDIA_ITEM_TITLE_SIZE),
+            title_color,
+            0.0,
+            info_w,
+            Some(crate::ui::MEDIA_ITEM_TITLE_LINE_H),
+        );
+        let meta_h = 18.0;
+        let block_gap = 2.0;
+        let block_h = title_g.size().y + block_gap + meta_h;
+        let block_top = row.top() + ((row.height() - block_h) * 0.5).max(0.0);
+        let title_h = title_g.size().y;
         draw::galley_in(
             &p,
-            Rect::from_min_size(Pos2::new(info_left, block_top), Vec2::new(info_w, 20.0)),
+            Rect::from_min_size(Pos2::new(info_left, block_top), Vec2::new(info_w, title_h)),
             title_g,
             title_color,
             HAlign::Left,
         );
 
-        let meta_y = block_top + 25.0;
-        let meta_h = 18.0;
+        let meta_y = block_top + title_h + block_gap;
         let dur_text = format_duration(film.duration);
         let short_genre = film.genre.split(" / ").next().unwrap_or(film.genre);
         let meta_text = if active {
@@ -379,133 +375,16 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
         p.rect_filled(thumb, CornerRadius::same(2), theme::rgba(235, 244, 240, 36));
     }
 
-    // 页脚与容量卡：单栏折叠布局随内容流排布，宽屏三栏贴底
-    let (foot_rect, card_rect) = if flow {
-        let card = Rect::from_min_size(
-            Pos2::new(inner_x(rect) + 2.0, viewport.bottom() + DRIVE_MARGIN_TOP),
-            Vec2::new(inner_w(rect) - 4.0, DRIVE_H),
-        );
-        let foot = Rect::from_min_size(
-            Pos2::new(inner_x(rect) + 4.0, card.bottom() + DRIVE_MARGIN_BOTTOM),
+    // 页脚：单栏折叠布局随内容流排布，宽屏三栏贴底
+    let foot_rect = if flow {
+        Rect::from_min_size(
+            Pos2::new(inner_x(rect) + 4.0, viewport.bottom() + FOOT_MARGIN_TOP),
             Vec2::new(inner_w(rect) - 8.0, FOOT_H),
-        );
-        (foot, card)
+        )
     } else {
-        (foot_rect(rect), drive_card_rect(rect))
+        foot_rect(rect)
     };
-    draw_drive_card(v.assets, &v.painter(), card_rect);
     draw_side_foot(&v.painter(), foot_rect);
-}
-
-fn draw_drive_card(assets: &crate::assets::Assets, p: &Painter, card_rect: Rect) {
-    draw::pill_bg(
-        p,
-        card_rect,
-        12,
-        theme::rgba(21, 33, 43, 194),
-        theme::line(),
-    );
-    let cx = card_rect.left() + 13.0;
-    let cy = card_rect.top() + 12.0;
-    let content_w = card_rect.width() - 26.0;
-    draw::icon_in(
-        p,
-        assets,
-        Icon::HardDrives,
-        Rect::from_min_size(Pos2::new(cx, cy + 1.25), Vec2::splat(14.0)),
-        14.0,
-        theme::INK_3,
-    );
-    let source = plugin::active();
-    let card_title = if source.is_local() {
-        "本地片库".to_owned()
-    } else {
-        format!("{} 片库", source.short_label())
-    };
-    draw::galley_in(
-        p,
-        Rect::from_min_max(
-            Pos2::new(cx + 21.0, cy),
-            Pos2::new(cx + content_w, cy + 16.5),
-        ),
-        draw::layout(p, &card_title, theme::regular(11.0), theme::INK_3, 0.0),
-        theme::INK_3,
-        HAlign::Left,
-    );
-    let real_root = if film::using_real_library() {
-        crate::media::scan::root_info()
-    } else {
-        None
-    };
-    let top_right = if source == SourceId::Smb {
-        real_root
-            .as_ref()
-            .map(|(_, size)| size.clone())
-            .unwrap_or_else(|| "局域网共享".to_owned())
-    } else if !source.is_local() {
-        "远程来源".to_owned()
-    } else {
-        real_root
-            .as_ref()
-            .map(|(_, size)| size.clone())
-            .unwrap_or_else(|| "1.2 TB / 2.0 TB".to_owned())
-    };
-    draw::galley_in(
-        p,
-        Rect::from_min_max(Pos2::new(cx, cy), Pos2::new(cx + content_w, cy + 16.5)),
-        draw::layout(p, &top_right, theme::mono(10.5), theme::INK_2, 0.0),
-        theme::INK_2,
-        HAlign::Right,
-    );
-    let bar_rect = Rect::from_min_size(Pos2::new(cx, cy + 16.5 + 8.0), Vec2::new(content_w, 4.0));
-    draw::bar(
-        p,
-        bar_rect,
-        2,
-        theme::rgba(233, 242, 239, 31),
-        theme::INK_2,
-        0.61,
-    );
-    let foot_y = bar_rect.bottom() + 7.0;
-    let foot_left = if !source.is_local() || film::using_real_library() {
-        format!("{} 部影片", film::library().len())
-    } else {
-        "24 部影片".to_owned()
-    };
-    draw::galley_in(
-        p,
-        Rect::from_min_size(Pos2::new(cx, foot_y), Vec2::new(content_w, 16.5)),
-        draw::layout(p, &foot_left, theme::regular(11.0), theme::INK_4, 0.0),
-        theme::INK_4,
-        HAlign::Left,
-    );
-    let foot_right = if source == SourceId::Smb {
-        if film::using_real_library() {
-            "SMB 共享 · 已同步".to_owned()
-        } else {
-            "待扫描 · 演示".to_owned()
-        }
-    } else if !source.is_local() {
-        if film::using_real_library() {
-            format!("{} 直连 · 已同步", source.short_label())
-        } else {
-            "内置插件 · 演示".to_owned()
-        }
-    } else if film::using_remote_library() {
-        "网络串流".to_owned()
-    } else {
-        match &real_root {
-            Some((name, _)) => format!("文件夹 · {name}"),
-            None => "上次扫描 · 2 分钟前".to_owned(),
-        }
-    };
-    draw::galley_in(
-        p,
-        Rect::from_min_size(Pos2::new(cx, foot_y), Vec2::new(content_w, 16.5)),
-        draw::layout(p, &foot_right, theme::regular(11.0), theme::INK_4, 0.0),
-        theme::INK_4,
-        HAlign::Right,
-    );
 }
 
 fn draw_side_foot(p: &Painter, rect: Rect) {

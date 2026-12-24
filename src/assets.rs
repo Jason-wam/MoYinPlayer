@@ -478,6 +478,23 @@ impl Assets {
     }
 
     /// 取影片对应的纹理：命中动态缩略图则返回；否则按需异步请求海报或内嵌剧照，未就绪时返回统一占位图。
+    /// 查询已上传图片纹理的像素尺寸，用于按 cover 方式裁切而不拉伸变形。
+    pub fn texture_size(&self, texture: TextureId) -> Option<eframe::egui::Vec2> {
+        if let Some(entry) = self
+            .dynamic_films
+            .borrow()
+            .values()
+            .find(|entry| entry.handle.id() == texture)
+        {
+            return Some(entry.handle.resolution_vec2());
+        }
+        self.films
+            .borrow()
+            .values()
+            .find(|handle| handle.id() == texture)
+            .map(|handle| handle.resolution_vec2())
+    }
+
     pub fn film_for(&self, film: &crate::model::film::Film) -> TextureId {
         if let Some(id) = self.touch_dynamic(film.id) {
             return id;

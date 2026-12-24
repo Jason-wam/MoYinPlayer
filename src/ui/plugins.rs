@@ -1,4 +1,4 @@
-//! 「片库插件」管理面板：模态卡片列表（本地 / Jellyfin / Emby / Bilibili / 抖音 / SMB）。
+//! 「片库插件」管理面板：模态卡片列表（本地 / Jellyfin / Emby / Bilibili / 抖音 / SMB / 抖音精选）。
 //!
 //! P1 只做来源注册、启停、切换与接入说明展开，不发起任何网络请求；视觉沿用片库
 //! Overlay 的深色面板、遮罩、圆角与暖琥珀强调色。
@@ -32,12 +32,12 @@ const DEFAULT_HINT: &str = "点击来源卡片切换当前片库；右侧开关�
 pub struct PluginLayout {
     pub panel: Rect,
     pub close: Rect,
-    pub cards: [Rect; 6],
+    pub cards: [Rect; 8],
     /// 卡片可点击切换来源的区域（排除右侧开关与操作按钮）。
-    pub bodies: [Rect; 6],
+    pub bodies: [Rect; 8],
     /// 在线插件的启停开关；本地片库为 None。
-    pub toggles: [Option<Rect>; 6],
-    pub actions: [Rect; 6],
+    pub toggles: [Option<Rect>; 8],
+    pub actions: [Rect; 8],
 }
 
 pub fn layout(screen: Rect) -> PluginLayout {
@@ -66,10 +66,10 @@ pub fn layout(screen: Rect) -> PluginLayout {
     let card_x = panel.left() + PAD_X;
     let card_w = (panel.width() - PAD_X * 2.0).max(40.0);
     let cards_top = panel.top() + HEADER_H + INTRO_H;
-    let mut cards = [Rect::NOTHING; 6];
-    let mut bodies = [Rect::NOTHING; 6];
-    let mut toggles = [None; 6];
-    let mut actions = [Rect::NOTHING; 6];
+    let mut cards = [Rect::NOTHING; 8];
+    let mut bodies = [Rect::NOTHING; 8];
+    let mut toggles = [None; 8];
+    let mut actions = [Rect::NOTHING; 8];
 
     for (i, source) in SourceId::ALL.into_iter().enumerate() {
         let card = Rect::from_min_size(
@@ -118,7 +118,7 @@ fn source_icon(source: SourceId) -> Icon {
     match source {
         SourceId::Local => Icon::HardDrives,
         SourceId::Jellyfin | SourceId::Emby => Icon::MonitorPlay,
-        SourceId::Bilibili | SourceId::Douyin => Icon::Play,
+        SourceId::Bilibili | SourceId::Douyin | SourceId::DouyinJingxuan | SourceId::Hongguo => Icon::Play,
         SourceId::Smb => Icon::HardDrives,
     }
 }
@@ -135,6 +135,7 @@ pub fn draw(v: &mut View, screen: Rect) {
         && v.state.bilibili_dialog.is_none()
         && v.state.douyin_dialog.is_none()
         && v.state.smb_dialog.is_none()
+        && v.state.local_dialog.is_none()
         && scrim_clicked(v.ui, screen, panel)
     {
         v.push(PlaybackAction::ClosePluginPanel);
@@ -284,7 +285,13 @@ pub fn draw(v: &mut View, screen: Rect) {
             SourceId::Bilibili => "请先启用 Bilibili 插件，即可打开扫码登录。",
             SourceId::Douyin => "请先启用抖音插件，即可粘贴 Cookie 登录并浏览推荐。",
             SourceId::Smb => "请先启用 SMB / 局域网共享插件，即可添加共享设备。",
-            SourceId::Local => "本地片库始终启用，可扫描本机文件夹并离线播放。",
+            SourceId::DouyinJingxuan => {
+                "请先启用抖音精选插件，即可复用抖音 Cookie 浏览精选中长视频。"
+            }
+            SourceId::Hongguo => "请先启用红果短剧插件，即可免登录浏览推荐与搜索。",
+            SourceId::Local => {
+                "点击「设置目录」添加多个本地视频文件夹；保存后合并扫描为一个片库，离线可用。"
+            }
         },
         None => DEFAULT_HINT,
     };
@@ -540,56 +547,44 @@ fn draw_card(v: &mut View, l: &PluginLayout, i: usize, source: SourceId) {
         p.circle_filled(knob, 8.0, draw::mix(theme::INK_2, theme::ACCENT, toggle_t));
     }
 
-    // 操作按钮：本地为「切换 / 使用中」，在线插件为「配置连接 / 扫码登录」
+    // 操作按钮：本地为「设置目录」，在线插件为「配置连接 / 扫码登录」等。
     let (act_hover, act_clicked) = v.click(("plugin-action", i), action);
     if act_clicked {
         if source.is_local() {
-            v.push(PlaybackAction::SwitchSource(SourceId::Local));
+            v.push(PlaybackAction::OpenPluginSetup(SourceId::Local));
+        } else if source == SourceId::Hongguo {
+            v.push(PlaybackAction::SwitchSource(source));
         } else {
             v.push(PlaybackAction::OpenPluginSetup(source));
         }
     }
     let p = v.painter();
-    let local_active = source.is_local() && active;
-    let clickable = !local_active;
-    let action_fill = if local_active {
-        theme::ink_alpha(9)
-    } else if !enabled {
+    let action_fill = if !enabled {
         theme::ink_alpha(8)
     } else if act_hover > 0.0 {
         theme::ink_alpha(24)
     } else {
         theme::ink_alpha(14)
     };
-    let action_border = if local_active || !enabled {
+    let action_border = if !enabled {
         theme::line()
     } else {
         draw::mix(theme::line(), theme::line_strong(), act_hover)
     };
-    let action_fg = if local_active || !enabled {
+    let action_fg = if !enabled {
         theme::INK_4
     } else {
         draw::mix(theme::INK_2, theme::INK, act_hover)
     };
     draw::pill_bg(&p, action, 9, action_fill, action_border);
     let label = if source.is_local() {
-        if active {
-            "使用中"
-        } else {
-            "切换"
-        }
+        "设置目录"
     } else {
         source.action_label()
     };
-    let label_color: Color32 = if enabled && !local_active {
-        action_fg
-    } else {
-        theme::INK_4
-    };
+    let label_color: Color32 = if enabled { action_fg } else { theme::INK_4 };
     let g = draw::layout(&p, label, theme::regular(11.5), label_color, 0.0);
     draw::galley_in(&p, action, g, label_color, HAlign::Center);
-
-    let _ = clickable;
 }
 
 fn scrim_clicked(ui: &mut eframe::egui::Ui, screen: Rect, panel: Rect) -> bool {

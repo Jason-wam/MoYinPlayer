@@ -135,16 +135,11 @@ fn headless_1440_home_renders_all_reference_text() {
 
     let has = |needle: &str| texts.iter().any(|t| t == needle);
     for expected in [
-        "墨映",
-        "MOYIN / LOCAL",
         "正在放映",
         "全部影片",
         "待看清单",
         "播放记录",
-        "Macintosh HD",
-        "Movies",
-        "导入文件夹",
-        "本机播放",
+        "片库来源",
         "片库",
         "电影",
         "雾港",
@@ -155,14 +150,12 @@ fn headless_1440_home_renders_all_reference_text() {
         "别回头，灯还亮着。",
         "本地典藏 · NO. 01",
         "导演 林知远",
-        "MIST HARBOR",
         "收藏",
         "添加书签",
         "剧情 / 悬疑",
         "01:47:08",
         "HEVC 10-bit · 3840×2160 · 23.976 fps",
         "DTS-HD MA 5.1",
-        "MistHarbor.2023.2160p.HDR.mkv",
         "守夜人",
         "CHAPTER 03 / 05",
         "00:38:14",
@@ -175,9 +168,6 @@ fn headless_1440_home_renders_all_reference_text() {
         "放映队列",
         "本片信息",
         "播放中 · 2023 · 1:47:08",
-        "1.2 TB / 2.0 TB",
-        "24 部影片",
-        "上次扫描 · 2 分钟前",
         "OFFLINE READY",
         "V1.4.2",
     ] {
@@ -206,12 +196,17 @@ fn compact_width_keeps_core_text_without_panicking() {
 
     let compact_texts = collect_texts(&ctx, &mut state, &assets, 1180.0, 760.0);
     assert!(compact_texts.iter().any(|t| t == "雾港"));
-    assert!(compact_texts.iter().any(|t| t == "MIST HARBOR"));
+    assert!(!compact_texts.iter().any(|t| t == "MIST HARBOR"));
     // 紧凑宽度下隐藏文字标签，仅保留字幕/音轨图标按钮。
     assert!(!compact_texts.iter().any(|t| t == "字幕"));
     assert!(compact_texts.iter().any(|t| t == "1.0×"));
 
     let narrow_texts = collect_texts(&ctx, &mut state, &assets, 960.0, 640.0);
-    assert!(narrow_texts.iter().any(|t| t == "雾港"));
+    assert!(
+        !narrow_texts.iter().any(|t| t == "雾港"),
+        "小尺寸全窗口播放器不显示片名区"
+    );
     assert!(narrow_texts.iter().any(|t| t == "已暂停"));
+    assert!(narrow_texts.iter().any(|t| t == "1.0×"));
+    assert!(narrow_texts.iter().any(|t| t == "别回头，灯还亮着。"));
 }

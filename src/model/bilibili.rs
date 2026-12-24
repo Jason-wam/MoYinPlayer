@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::film::{Chapter, Film};
 use super::jellyfin::{self, decode_poster_rgba, PosterRgba};
+use super::text::normalize_display_text;
 use crate::media::bilibili::{
     year_from_unix, BiliSource, BilibiliFetch, DownloadedBiliCover, PlayUrl, RemoteBiliVideo,
 };
@@ -497,10 +498,10 @@ fn cached_to_film(cached: &CachedBiliFilm) -> Film {
     };
     Film {
         id: leak(cached.id.clone()),
-        cn: leak(cached.cn.clone()),
+        cn: leak(normalize_display_text(&cached.cn)),
         en: leak(cached.en.clone()),
         img: PLACEHOLDER_IMAGE,
-        alt: leak(cached.alt.clone()),
+        alt: leak(normalize_display_text(&cached.alt)),
         year: cached.year,
         director: leak(cached.director.clone()),
         genre: leak(cached.genre.clone()),

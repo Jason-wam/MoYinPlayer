@@ -35,6 +35,30 @@ pub struct Film {
     pub chapters: &'static [Chapter],
 }
 
+/// 在线按需片库（如红果短剧）尚未加载任何内容时的占位影片，避免主界面展示演示片库内容。
+pub const EMPTY_FILM: Film = Film {
+    id: "",
+    cn: "片库还没有内容",
+    en: "LIBRARY IS EMPTY",
+    img: "hero.jpg",
+    alt: "片库暂无内容",
+    year: 2026,
+    director: "",
+    genre: "",
+    duration: 0,
+    progress: 0,
+    res: "",
+    spec: "",
+    audio: "AAC 2.0",
+    size: "—",
+    rating: "—",
+    file: "",
+    path: "",
+    sub: "打开片库，浏览推荐短剧或搜索想看的内容",
+    want: false,
+    chapters: &[],
+};
+
 pub const FILMS: [Film; 8] = [
     Film {
         id: "mist-harbor",
@@ -362,8 +386,14 @@ pub const FILMS: [Film; 8] = [
     },
 ];
 
+/// 空章节占位（在线按需片库尚未加载内容时使用）。
+pub const EMPTY_CHAPTER: Chapter = Chapter { name: "", at: 0 };
+
 /// 当前播放进度命中第几章（返回 0 基下标与章节引用）。
 pub fn chapter_at(film: &Film, at: u32) -> (usize, &'static Chapter) {
+    if film.chapters.is_empty() {
+        return (0, &EMPTY_CHAPTER);
+    }
     let mut index = 0;
     for (i, chapter) in film.chapters.iter().enumerate() {
         if at >= chapter.at {
@@ -414,6 +444,10 @@ static EMBY_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 static BILIBILI_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 /// 抖音浏览/播放过的影片（P8）：从动态浏览结果按需追加，未浏览时回退演示条目。
 static DOUYIN_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
+/// 抖音精选浏览/播放过的影片：与普通抖音片库分开保存，切换来源互不覆盖。
+static DOUYIN_JINGXUAN_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
+/// 红果短剧浏览/播放过的影片：按需追加。
+static HONGGUO_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 /// SMB 局域网共享聚合片库：多个共享扫描合并后安装，未扫描时回退演示条目。
 static SMB_RUNTIME: RwLock<Option<&'static [Film]>> = RwLock::new(None);
 
@@ -425,6 +459,8 @@ fn server_runtime(source: SourceId) -> Option<&'static RwLock<Option<&'static [F
         SourceId::Bilibili => Some(&BILIBILI_RUNTIME),
         SourceId::Douyin => Some(&DOUYIN_RUNTIME),
         SourceId::Smb => Some(&SMB_RUNTIME),
+        SourceId::DouyinJingxuan => Some(&DOUYIN_JINGXUAN_RUNTIME),
+        SourceId::Hongguo => Some(&HONGGUO_RUNTIME),
         SourceId::Local => None,
     }
 }
@@ -550,6 +586,12 @@ pub fn restore_demo_library() {
         *guard = None;
     }
     if let Ok(mut guard) = SMB_RUNTIME.write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = DOUYIN_JINGXUAN_RUNTIME.write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = HONGGUO_RUNTIME.write() {
         *guard = None;
     }
     REMOTE_RUNTIME.store(false, Ordering::Relaxed);

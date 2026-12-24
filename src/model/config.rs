@@ -28,18 +28,18 @@ const CONFIG_DIR_NAME: &str = "MoBanPlayer";
 const CONFIG_DIR_NAME_UNIX: &str = "moban-player";
 const CONFIG_FILE: &str = "state.json";
 
-fn default_enabled() -> [bool; 6] {
-    [true; 6]
+fn default_enabled() -> [bool; 8] {
+    [true; 8]
 }
 
-/// 兼容旧版 4 / 5 项 `enabled` 配置：读到更短的数组时补齐为默认启用（新增来源默认启用）。
-fn deserialize_enabled<'de, D>(deserializer: D) -> Result<[bool; 6], D::Error>
+/// 兼容旧版 4 / 5 / 6 / 7 项 `enabled` 配置：读到更短的数组时补齐为默认启用（新增来源默认启用）。
+fn deserialize_enabled<'de, D>(deserializer: D) -> Result<[bool; 8], D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let values = Vec::<bool>::deserialize(deserializer)?;
-    let mut enabled = [true; 6];
-    for (index, value) in values.into_iter().take(6).enumerate() {
+    let mut enabled = [true; 8];
+    for (index, value) in values.into_iter().take(8).enumerate() {
         enabled[index] = value;
     }
     Ok(enabled)
@@ -52,7 +52,7 @@ pub struct AppConfig {
     pub active_source: SourceId,
     /// 顺序与 `SourceId::ALL` 一致；第 0 项（本地）始终为 true。
     #[serde(default = "default_enabled", deserialize_with = "deserialize_enabled")]
-    pub enabled: [bool; 6],
+    pub enabled: [bool; 8],
     pub settings: Settings,
     pub volume: u8,
     pub muted: bool,
@@ -65,6 +65,8 @@ pub struct AppConfig {
     /// 影片 id → 书签数量。
     pub bookmarks: BTreeMap<String, u32>,
     pub recent_scan_dir: Option<String>,
+    /// 本地片库扫描目录列表（支持多个文件夹）；为空时兼容旧版 `recent_scan_dir`。
+    pub local_dirs: Vec<String>,
     /// 密钥链凭据槽位引用（只存非敏感名称，不存密码 / token）。
     pub credential_slots: BTreeMap<String, String>,
     /// Jellyfin 连接的非敏感信息（服务器地址、用户名、用户 ID、登录方式）；密钥存独立凭据文件。
@@ -97,6 +99,7 @@ impl Default for AppConfig {
             favorites: BTreeSet::new(),
             bookmarks: BTreeMap::new(),
             recent_scan_dir: None,
+            local_dirs: Vec::new(),
             credential_slots: BTreeMap::new(),
             jellyfin: JellyfinPrefs::default(),
             emby: JellyfinPrefs::default(),
@@ -109,6 +112,14 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// 当前生效的本地片库目录：优先使用 `local_dirs`，为空时回退旧版单目录 `recent_scan_dir`。
+    pub fn local_directories(&self) -> Vec<String> {
+        if !self.local_dirs.is_empty() {
+            return self.local_dirs.clone();
+        }
+        self.recent_scan_dir.iter().cloned().collect()
+    }
+
     /// 校验并规整字段：本地始终启用、停用的当前来源回退本地、音量与倍速夹到有效范围、
     /// 清理非法进度与非正书签。
     pub fn normalized(mut self) -> Self {
@@ -133,6 +144,13 @@ impl AppConfig {
             .recent_scan_dir
             .map(|d| d.trim().to_owned())
             .filter(|d| !d.is_empty());
+        let mut seen = BTreeSet::new();
+        self.local_dirs = self
+            .local_dirs
+            .into_iter()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty() && seen.insert(d.clone()))
+            .collect();
         self.credential_slots
             .retain(|slot, reference| !slot.trim().is_empty() && !reference.trim().is_empty());
         self.current_film = self

@@ -34,7 +34,13 @@ impl QueueFeed {
     pub fn source(&self) -> SourceId {
         match self {
             Self::Bilibili { .. } => SourceId::Bilibili,
-            Self::Douyin { .. } => SourceId::Douyin,
+            Self::Douyin { browse, .. } => {
+                if browse.jingxuan_mode {
+                    SourceId::DouyinJingxuan
+                } else {
+                    SourceId::Douyin
+                }
+            }
         }
     }
 
@@ -173,6 +179,7 @@ impl Default for Settings {
 pub enum Popover {
     Audio,
     Settings,
+    Danmaku,
 }
 
 /// 播放设置弹层里的 4 个开关。
@@ -708,6 +715,20 @@ impl SmbDialog {
     }
 }
 
+/// 本地片库目录配置对话框：草稿目录列表，支持添加多个文件夹，提交时写入本地片库配置并扫描。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalDialog {
+    pub dirs: Vec<String>,
+}
+
+impl LocalDialog {
+    pub fn from_dirs(dirs: &[String]) -> Self {
+        Self {
+            dirs: dirs.to_vec(),
+        }
+    }
+}
+
 /// 一次用户动作。UI 绘制时采集，帧末统一应用，避免绘制中途改状态导致同一帧前后不一致。
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaybackAction {
@@ -729,6 +750,10 @@ pub enum PlaybackAction {
     SetDanmakuOpacity(u8),
     /// 切换弹幕字号档位（0 小 / 1 标准 / 2 大）。
     SetDanmakuFontSize(u8),
+    /// 调整弹幕显示区域（仅占画面顶部百分比，10–100）。
+    SetDanmakuArea(u8),
+    /// 调整弹幕密度（10–100）。
+    SetDanmakuDensity(u8),
     /// 开关某类弹幕（滚动 / 顶部 / 底部）。
     ToggleDanmakuKind(DanmakuKind),
     NextRate,
@@ -745,6 +770,8 @@ pub enum PlaybackAction {
     ToggleFavorite,
     AddBookmark,
     ToggleImmersive,
+    /// 切换「全窗口」播放：画面铺满应用窗口，控制面板悬浮在窗口中央。
+    ToggleWindowFill,
     /// 键盘 ↑/↓ 调节音量（步进值，正数增大）。
     VolumeStep(i32),
     ShowNotice(Notice),
@@ -758,13 +785,19 @@ pub enum PlaybackAction {
     SetLibraryCategory(LibraryCategory),
     /// 搜索框文本变化。
     SetLibraryQuery(String),
+    /// 手动提交搜索（回车或点击搜索按钮；B 站 / 红果短剧输入时不自动搜索）。
+    SubmitLibrarySearch,
+    /// 切换红果短剧推荐频道。
+    SetHongguoChannel(usize),
+    /// 重试红果短剧列表加载。
+    HongguoRetry,
     /// 键盘 / 单击选中某张卡片（只更新详情，不立即播放）。
     SelectLibraryEntry(usize),
     /// 返回片库上一级（媒体服务器目录或 B 站分区）。
     LibraryBack,
     /// 键盘移动 Overlay 选中项。
     MoveLibrarySelection(i32),
-    /// 载入 Overlay 选中的影片并关闭 Overlay（`usize` 为 `FILMS` 下标）。
+    /// 直接播放 Overlay 选中的影片并关闭 Overlay（`usize` 为 `FILMS` 下标）。
     PlayLibraryFilm(usize),
     /// 激活 Overlay 当前列表的一行：影片直接播放，媒体库文件夹/剧集/合集进入下一级。
     ActivateLibraryEntry(usize),
@@ -824,6 +857,8 @@ pub enum PlaybackAction {
     ClearDouyinLogin,
     /// 切换抖音 Overlay 顶部标签（推荐 / 历史 / 收藏）。
     SetDouyinTab(DouyinTab),
+    /// 切换抖音精选分类（索引对应 `JINGXUAN_CATEGORIES`）。
+    SetDouyinJingxuanCategory(usize),
     /// 重试抖音列表加载。
     DouyinRetry,
     /// 关闭 SMB / 局域网共享管理对话框。
@@ -842,6 +877,14 @@ pub enum PlaybackAction {
     RescanSmbShares,
     /// 提交 SMB 共享表单（校验并写入运行时配置，由应用层保存凭据并发起扫描）。
     SubmitSmbShare,
+    /// 关闭本地片库目录配置对话框。
+    CloseLocalDialog,
+    /// 打开系统文件夹选择器，向本地目录草稿添加一个或多个文件夹。
+    BrowseLocalDir,
+    /// 移除本地目录草稿中的指定项。
+    RemoveLocalDir(usize),
+    /// 提交本地片库目录列表（持久化并扫描所有目录）。
+    SubmitLocalDirs,
     /// 滚动 SMB 共享列表（相对条数）。
     ScrollSmbList(i32),
     /// 片库浏览器按 SMB 共享筛选（None 表示全部共享）。
@@ -862,6 +905,8 @@ pub struct PlaybackState {
     pub playing: bool,
     /// 真实视频正在打开、解析直链或缓冲等待画面时置 true，界面在放映舞台显示 loading。
     pub video_loading: bool,
+    /// 片库中双击红果短剧剧集后，等待后台拉取分集目录的剧集（series_id, 标题）。
+    pub pending_hongguo_series: Option<(String, String)>,
     pub volume: u8,
     pub muted: bool,
     pub subtitles: bool,
@@ -883,6 +928,8 @@ pub struct PlaybackState {
     pub settings: Settings,
     pub popover: Option<Popover>,
     pub immersive: bool,
+    /// 窗口内播放器模式：不进入系统全屏，但画面铺满窗口并使用悬浮控制面板。
+    pub window_fill: bool,
     pub library: LibraryOverlay,
     /// 窄屏单栏布局的整页滚动偏移（宽屏下不使用）。
     pub page_scroll: f32,
@@ -910,6 +957,10 @@ pub struct PlaybackState {
     pub douyin_dialog: Option<DouyinDialog>,
     /// SMB / 局域网共享管理对话框（模态，叠加在插件面板之上）。
     pub smb_dialog: Option<SmbDialog>,
+    /// 本地片库扫描目录（持久化到 config.local_dirs）。
+    pub local_dirs: Vec<String>,
+    /// 本地片库目录配置对话框（模态，叠加在插件面板之上）。
+    pub local_dialog: Option<LocalDialog>,
     pub toast: Option<Toast>,
 }
 
@@ -920,7 +971,11 @@ pub const SUBTITLE_TRACKS: [&str; 2] = ["外挂字幕 · 简体中文", "关闭�
 impl Default for PlaybackState {
     fn default() -> Self {
         let films = film::library();
-        let positions: Vec<f64> = films.iter().map(|f| f.progress as f64).collect();
+        let slots = films.len().max(1);
+        let mut positions: Vec<f64> = films.iter().map(|f| f.progress as f64).collect();
+        if positions.is_empty() {
+            positions.push(0.0);
+        }
         let audio_labels: Vec<String> = AUDIO_TRACKS.iter().map(|l| (*l).to_owned()).collect();
         let subtitle_labels: Vec<String> =
             SUBTITLE_TRACKS.iter().map(|l| (*l).to_owned()).collect();
@@ -930,6 +985,7 @@ impl Default for PlaybackState {
             positions,
             playing: false,
             video_loading: false,
+            pending_hongguo_series: None,
             volume: 68,
             muted: false,
             subtitles: true,
@@ -938,14 +994,15 @@ impl Default for PlaybackState {
             side_tab: SideTab::Queue,
             audio_track: 0,
             subtitle_track: 0,
-            favorites: vec![false; films.len()],
-            bookmarks: vec![0; films.len()],
+            favorites: vec![false; slots],
+            bookmarks: vec![0; slots],
             audio_labels,
             subtitle_labels,
             subtitle_text: None,
             settings: Settings::default(),
             popover: None,
             immersive: false,
+            window_fill: false,
             library: LibraryOverlay::default(),
             page_scroll: 0.0,
             queue_scroll: 0.0,
@@ -960,6 +1017,8 @@ impl Default for PlaybackState {
             bilibili_dialog: None,
             douyin_dialog: None,
             smb_dialog: None,
+            local_dirs: Vec::new(),
+            local_dialog: None,
             toast: None,
         }
     }
@@ -982,6 +1041,7 @@ impl PlaybackState {
         self.volume = cfg.volume.min(100);
         self.muted = cfg.muted;
         self.rate_index = cfg.rate_index.min(RATES.len() - 1);
+        self.local_dirs = cfg.local_directories();
         let films = film::library();
         if films.is_empty() {
             return;
@@ -1056,6 +1116,7 @@ impl PlaybackState {
             favorites,
             bookmarks,
             recent_scan_dir: None,
+            local_dirs: self.local_dirs.clone(),
             credential_slots: std::collections::BTreeMap::new(),
             jellyfin: jellyfin::prefs(),
             emby: jellyfin::prefs_for(ServerKind::Emby),
@@ -1069,6 +1130,9 @@ impl PlaybackState {
     pub fn film(&self) -> &'static Film {
         let films = film::library();
         if films.is_empty() {
+            if film::active_source() == SourceId::Hongguo {
+                return &film::EMPTY_FILM;
+            }
             return &film::FILMS[0];
         }
         &films[self.current.min(films.len() - 1)]
@@ -1094,12 +1158,16 @@ impl PlaybackState {
     /// 当前全局来源变更后，按新片库重建播放 / 收藏 / 书签等与片库长度相关的状态。
     fn rebuild_for_library(&mut self) {
         let films = film::library();
+        let slots = films.len().max(1);
         self.current = 0;
         self.positions = films.iter().map(|f| f.progress as f64).collect();
+        if self.positions.is_empty() {
+            self.positions.push(0.0);
+        }
         self.position = self.positions.first().copied().unwrap_or(0.0);
         self.playing = false;
-        self.favorites = vec![false; films.len()];
-        self.bookmarks = vec![0; films.len()];
+        self.favorites = vec![false; slots];
+        self.bookmarks = vec![0; slots];
         self.audio_track = 0;
         self.subtitle_track = 0;
         self.subtitles = true;
@@ -1115,6 +1183,7 @@ impl PlaybackState {
         self.queue_feed = None;
         self.collection_scroll = 0.0;
         self.collection = None;
+        self.pending_hongguo_series = None;
     }
 
     pub fn duration(&self) -> f64 {
@@ -1434,12 +1503,17 @@ impl PlaybackState {
         request: &DouyinFeedRequest,
         page: &DouyinBrowsePage,
     ) -> bool {
+        let source = self
+            .queue_feed
+            .as_ref()
+            .map(QueueFeed::source)
+            .unwrap_or(SourceId::Douyin);
         let films = self
             .queue_feed
             .as_mut()
             .and_then(|feed| feed.commit_douyin_page(request, page));
         if let Some(films) = films {
-            self.extend_browse_queue(SourceId::Douyin, &films);
+            self.extend_browse_queue(source, &films);
             true
         } else {
             false
@@ -1656,6 +1730,12 @@ impl PlaybackState {
                 let label = self.danmaku.settings.font_label();
                 self.show_toast(format!("弹幕字号：{label}"), now);
             }
+            PlaybackAction::SetDanmakuArea(area) => {
+                self.danmaku.settings.area = crate::model::danmaku::snap_layout_percent(area);
+            }
+            PlaybackAction::SetDanmakuDensity(density) => {
+                self.danmaku.settings.density = crate::model::danmaku::snap_layout_percent(density);
+            }
             PlaybackAction::ToggleDanmakuKind(kind) => {
                 let next = !self.danmaku.settings.allows_kind(kind);
                 self.danmaku.settings.set_kind(kind, next);
@@ -1745,6 +1825,20 @@ impl PlaybackState {
                 };
                 self.show_toast(msg, now);
             }
+            PlaybackAction::ToggleWindowFill => {
+                if self.immersive {
+                    self.immersive = false;
+                    self.window_fill = true;
+                } else {
+                    self.window_fill = !self.window_fill;
+                }
+                let msg = if self.window_fill {
+                    "已进入全窗口播放"
+                } else {
+                    "已退出全窗口播放"
+                };
+                self.show_toast(msg, now);
+            }
             PlaybackAction::ShowNotice(notice) => {
                 self.show_toast(notice.text(), now);
             }
@@ -1778,7 +1872,35 @@ impl PlaybackState {
                     Some(LibraryEntry::Folder { id, .. }) => self.library.navigate_into(id.clone()),
                     Some(LibraryEntry::Film(film)) => {
                         let source = film::active_source();
-                        if matches!(source, SourceId::Bilibili | SourceId::Douyin) {
+                        let hongguo_series = (source == SourceId::Hongguo)
+                            .then(|| crate::media::hongguo::parse_series_film_id(film.id))
+                            .flatten()
+                            .map(|series_id| (series_id.to_owned(), **film));
+                        if let Some((series_id, series_film)) = hongguo_series {
+                            let films: Vec<Film> = entries
+                                .iter()
+                                .filter_map(|entry| match entry {
+                                    LibraryEntry::Film(item) => Some(**item),
+                                    _ => None,
+                                })
+                                .collect();
+                            let films = if films.iter().any(|item| item.id == series_film.id) {
+                                films
+                            } else {
+                                vec![series_film]
+                            };
+                            self.install_browse_queue(SourceId::Hongguo, &films, None);
+                            self.pending_hongguo_series =
+                                Some((series_id, series_film.cn.to_owned()));
+                            self.playing = true;
+                            self.video_loading = true;
+                            self.library.close();
+                            return;
+                        }
+                        if matches!(
+                            source,
+                            SourceId::Bilibili | SourceId::Douyin | SourceId::DouyinJingxuan
+                        ) {
                             let films: Vec<Film> = entries
                                 .iter()
                                 .filter_map(|entry| match entry {
@@ -1818,14 +1940,18 @@ impl PlaybackState {
                         self.library.reveal = false;
                     }
                     Some(LibraryEntry::BiliMore) => {
-                        if self.library.douyin_mode() {
+                        if self.library.hongguo_mode() {
+                            self.library.hongguo.request_more();
+                        } else if self.library.douyin_mode() {
                             self.library.douyin.request_more();
                         } else {
                             self.library.bili.request_more();
                         }
                     }
                     Some(LibraryEntry::BiliStatus { retry: true, .. }) => {
-                        if self.library.douyin_mode() {
+                        if self.library.hongguo_mode() {
+                            self.library.hongguo.retry();
+                        } else if self.library.douyin_mode() {
                             self.library.douyin.retry();
                         } else {
                             self.library.bili.retry();
@@ -1834,6 +1960,17 @@ impl PlaybackState {
                     Some(LibraryEntry::BiliStatus { retry: false, .. }) => {}
                     None => {}
                 }
+            }
+            PlaybackAction::SubmitLibrarySearch => {
+                self.library.submit_search();
+            }
+            PlaybackAction::SetHongguoChannel(index) => {
+                self.library.set_hongguo_channel(index);
+                self.library.query.clear();
+                self.library.search_submitted = false;
+            }
+            PlaybackAction::HongguoRetry => {
+                self.library.hongguo.retry();
             }
             PlaybackAction::SetBiliTab(tab) => {
                 self.library.bili.set_tab(tab);
@@ -1856,6 +1993,12 @@ impl PlaybackState {
                 self.library.scroll = 0.0;
                 self.library.reveal = false;
             }
+            PlaybackAction::SetDouyinJingxuanCategory(index) => {
+                self.library.douyin.set_jingxuan_category(index);
+                self.library.selected = 0;
+                self.library.scroll = 0.0;
+                self.library.reveal = false;
+            }
             PlaybackAction::DouyinRetry => {
                 self.library.douyin.retry();
             }
@@ -1868,13 +2011,9 @@ impl PlaybackState {
             PlaybackAction::PlayLibraryFilm(index) => {
                 if index < film::library().len() {
                     self.queue_reveal = true;
-                    // 与参考稿 selectFilm 一致：选中当前正在放映的影片不重载、保留播放状态；
-                    // 换成其他影片则载入为暂停态并提示「已载入《X》」。
-                    if index != self.current {
-                        self.select_film(index, false);
-                        let cn = self.film().cn;
-                        self.show_toast(format!("已载入《{cn}》"), now);
-                    }
+                    // 片库中双击或点击「播放」：直接开始播放；当前影片继续/从头播放，
+                    // 不弹出「已载入」或开始播放 Toast。
+                    self.select_film(index, true);
                 }
                 self.library.close();
             }
@@ -1904,7 +2043,8 @@ impl PlaybackState {
                     .clone()
                     .filter(|view| view.films.iter().any(|film| film.id == film_id.as_str()))
                     .or_else(|| super::bilibili::collection_for_film_id(&film_id))
-                    .or_else(|| super::douyin::collection_for_film_id(&film_id));
+                    .or_else(|| super::douyin::collection_for_film_id(&film_id))
+                    .or_else(|| super::hongguo::collection_for_film_id(&film_id));
                 if let Some(collection) = collection {
                     let source = collection.source;
                     let films = collection.films;
@@ -1931,6 +2071,7 @@ impl PlaybackState {
                 self.bilibili_dialog = None;
                 self.douyin_dialog = None;
                 self.smb_dialog = None;
+                self.local_dialog = None;
             }
             PlaybackAction::ClosePluginPanel => {
                 self.plugins_open = false;
@@ -1939,6 +2080,7 @@ impl PlaybackState {
                 self.bilibili_dialog = None;
                 self.douyin_dialog = None;
                 self.smb_dialog = None;
+                self.local_dialog = None;
             }
             PlaybackAction::SwitchSource(source) => {
                 if !plugin::is_enabled(source) {
@@ -1976,7 +2118,7 @@ impl PlaybackState {
                         if source == SourceId::Bilibili {
                             self.bilibili_dialog = None;
                         }
-                        if source == SourceId::Douyin {
+                        if matches!(source, SourceId::Douyin | SourceId::DouyinJingxuan) {
                             self.douyin_dialog = None;
                         }
                         if source == SourceId::Smb {
@@ -1997,7 +2139,7 @@ impl PlaybackState {
                         if source == SourceId::Bilibili {
                             self.bilibili_dialog = None;
                         }
-                        if source == SourceId::Douyin {
+                        if matches!(source, SourceId::Douyin | SourceId::DouyinJingxuan) {
                             self.douyin_dialog = None;
                         }
                         if source == SourceId::Smb {
@@ -2010,7 +2152,11 @@ impl PlaybackState {
             PlaybackAction::OpenPluginSetup(source) => {
                 if source.is_local() {
                     self.plugin_hint = None;
-                    self.show_toast("本地片库已内置，可直接切换", now);
+                    self.jellyfin_dialog = None;
+                    self.bilibili_dialog = None;
+                    self.douyin_dialog = None;
+                    self.smb_dialog = None;
+                    self.local_dialog = Some(LocalDialog::from_dirs(&self.local_dirs));
                 } else if !plugin::is_enabled(source) {
                     self.plugin_hint = Some(source);
                     self.show_toast(format!("请先启用 {} 插件", source.name()), now);
@@ -2019,28 +2165,60 @@ impl PlaybackState {
                     self.bilibili_dialog = None;
                     self.douyin_dialog = None;
                     self.smb_dialog = None;
+                    self.local_dialog = None;
                     self.jellyfin_dialog = Some(JellyfinDialog::for_source(source));
                 } else if source == SourceId::Bilibili {
                     self.plugin_hint = None;
                     self.jellyfin_dialog = None;
                     self.douyin_dialog = None;
                     self.smb_dialog = None;
+                    self.local_dialog = None;
                     self.bilibili_dialog = Some(BilibiliDialog::from_runtime());
-                } else if source == SourceId::Douyin {
+                } else if matches!(source, SourceId::Douyin | SourceId::DouyinJingxuan) {
                     self.plugin_hint = None;
                     self.jellyfin_dialog = None;
                     self.bilibili_dialog = None;
                     self.smb_dialog = None;
+                    self.local_dialog = None;
                     self.douyin_dialog = Some(DouyinDialog::from_runtime());
                 } else if source == SourceId::Smb {
                     self.plugin_hint = None;
                     self.jellyfin_dialog = None;
                     self.bilibili_dialog = None;
                     self.douyin_dialog = None;
+                    self.local_dialog = None;
                     self.smb_dialog = Some(SmbDialog::from_runtime());
                 } else {
                     self.plugin_hint = Some(source);
                     self.show_toast("该来源已内置", now);
+                }
+            }
+            PlaybackAction::CloseLocalDialog => {
+                self.local_dialog = None;
+            }
+            PlaybackAction::BrowseLocalDir => {}
+            PlaybackAction::RemoveLocalDir(index) => {
+                if let Some(dialog) = self.local_dialog.as_mut() {
+                    if index < dialog.dirs.len() {
+                        dialog.dirs.remove(index);
+                    }
+                }
+            }
+            PlaybackAction::SubmitLocalDirs => {
+                if let Some(dialog) = self.local_dialog.take() {
+                    let mut cleaned: Vec<String> = Vec::new();
+                    for dir in &dialog.dirs {
+                        let dir = dir.trim().to_owned();
+                        if !dir.is_empty() && !cleaned.contains(&dir) {
+                            cleaned.push(dir);
+                        }
+                    }
+                    if cleaned.is_empty() {
+                        self.local_dialog = Some(dialog);
+                        self.show_toast("请至少添加一个本地视频文件夹", now);
+                    } else {
+                        self.local_dirs = cleaned;
+                    }
                 }
             }
             PlaybackAction::CloseJellyfinDialog => {

@@ -561,4 +561,106 @@ mod ui {
         film::uninstall_source_library(SourceId::Bilibili);
         plugin::reset();
     }
+
+    #[test]
+    fn danmaku_respects_display_area_and_density() {
+        let _guard = UI_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        plugin::reset();
+        if !plugin::is_enabled(SourceId::Bilibili) {
+            plugin::toggle(SourceId::Bilibili);
+        }
+        assert!(plugin::set_active(SourceId::Bilibili));
+        film::install_source_library(SourceId::Bilibili, vec![bili_film()]);
+
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let assets = Assets::load(&ctx);
+        let mut state = PlaybackState::default();
+        let film_id = state.film().id.to_owned();
+        state.danmaku.begin(&film_id);
+        let mut items = vec![
+            DanmakuItem {
+                time_ms: 500,
+                mode: 5,
+                size: 25,
+                color: 0xFF_FF_FF,
+                text: "区域顶部".to_owned(),
+            },
+            DanmakuItem {
+                time_ms: 500,
+                mode: 4,
+                size: 25,
+                color: 0xFF_FF_FF,
+                text: "区域底部".to_owned(),
+            },
+        ];
+        for i in 0..24 {
+            items.push(DanmakuItem {
+                time_ms: 500,
+                mode: 1,
+                size: 25,
+                color: 0xFF_FF_FF,
+                text: format!("密集{i:02}"),
+            });
+        }
+        state.danmaku.finish(&film_id, items);
+        state.position = 1.0;
+        state.playing = false;
+
+        // 100% 区域 + 100% 密度：多条滚动弹幕同屏，底部固定弹幕靠近画面底部。
+        let full = text_y(&ctx, &assets, &mut state, 2.0);
+        let y_bottom_full = full
+            .iter()
+            .find(|(text, _)| text == "区域底部")
+            .map(|(_, y)| *y)
+            .expect("100% 区域应显示底部弹幕");
+        let dense_full = full
+            .iter()
+            .filter(|(text, _)| text.starts_with("密集"))
+            .count();
+        // 每条弹幕由正文 + 阴影两份文本 Shape 组成。
+        assert!(
+            dense_full >= 4,
+            "100% 密度应有多条滚动弹幕同屏：{} 条",
+            dense_full / 2
+        );
+
+        // 密度降到 10%：滚动轨道收缩为 1 条，同屏滚动弹幕只剩 1 条。
+        state.apply(PlaybackAction::SetDanmakuDensity(10), 2.1);
+        let sparse = text_y(&ctx, &assets, &mut state, 2.1);
+        let dense_low = sparse
+            .iter()
+            .filter(|(text, _)| text.starts_with("密集"))
+            .count();
+        assert_eq!(
+            dense_low, 2,
+            "10% 密度应只保留一条滚动轨道（1 条弹幕 = 2 份文本 Shape）"
+        );
+
+        // 显示区域缩小到 30%：底部固定弹幕整体上移到顶部 30% 区域内。
+        state.apply(PlaybackAction::SetDanmakuDensity(100), 2.2);
+        state.apply(PlaybackAction::SetDanmakuArea(30), 2.3);
+        let narrow = text_y(&ctx, &assets, &mut state, 2.3);
+        let y_bottom_narrow = narrow
+            .iter()
+            .find(|(text, _)| text == "区域底部")
+            .map(|(_, y)| *y)
+            .expect("30% 区域仍应显示底部弹幕");
+        assert!(
+            y_bottom_narrow < y_bottom_full - 40.0,
+            "30% 显示区域的底部弹幕应明显高于 100% 区域：{y_bottom_narrow} vs {y_bottom_full}"
+        );
+        assert!(narrow.iter().any(|(text, _)| text == "区域顶部"));
+
+        // 10% 区域边界仍保留至少一条滚动轨道，不崩溃且弹幕可见。
+        state.apply(PlaybackAction::SetDanmakuArea(10), 2.4);
+        let tiny = text_y(&ctx, &assets, &mut state, 2.4);
+        assert!(
+            tiny.iter().any(|(text, _)| text.starts_with("密集")),
+            "10% 显示区域仍应能显示滚动弹幕"
+        );
+
+        film::uninstall_source_library(SourceId::Bilibili);
+        plugin::reset();
+    }
 }

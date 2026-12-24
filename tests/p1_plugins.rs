@@ -50,7 +50,7 @@ fn plugin_registry_defaults_toggle_switch_and_library_switching() {
 
     let cfg = plugin::config();
     assert_eq!(cfg.active, SourceId::Local);
-    assert_eq!(cfg.enabled, [true, true, true, true, true, true]);
+    assert_eq!(cfg.enabled, [true, true, true, true, true, true, true, true]);
     assert_eq!(film::library().len(), 8);
     assert_eq!(library::total_count(), 24);
     let overlay = library::LibraryOverlay::default();
@@ -382,7 +382,7 @@ fn rail_plugin_sources_and_plugin_panel_interactions() {
     assert!(has_text(&texts, "片库插件"));
     assert!(has_text(
         &texts,
-        "SOURCE PLUGINS · 6 个内置来源 · 6 个已启用"
+        "SOURCE PLUGINS · 8 个内置来源 · 8 个已启用"
     ));
     assert!(has_text(&texts, "本地片库"));
     assert!(has_text(&texts, "Jellyfin"));
@@ -397,7 +397,7 @@ fn rail_plugin_sources_and_plugin_panel_interactions() {
     assert!(has_text(&texts, "已启用 · 未登录"));
     assert!(has_text_containing(&texts, "点击来源卡片切换当前片库"));
 
-    // 面板打开时屏蔽底层点击与全局快捷键（点左栏「导入文件夹」位置不应触发，空格不切换播放）
+    // 面板打开时屏蔽底层点击与全局快捷键（空格不切换播放）
     h.key(Key::Space);
     assert!(!h.state.playing, "插件面板打开时空格不应触发播放");
     h.click(Pos2::new(24.0, 24.0));
@@ -451,7 +451,7 @@ fn rail_plugin_sources_and_plugin_panel_interactions() {
     assert!(has_text(&texts, "已停用 · 可在需要时启用"));
     assert!(has_text(
         &texts,
-        "SOURCE PLUGINS · 6 个内置来源 · 5 个已启用"
+        "SOURCE PLUGINS · 8 个内置来源 · 7 个已启用"
     ));
 
     // 本地片库不可停用：面板里本地卡片没有开关
@@ -502,7 +502,6 @@ fn source_switch_updates_rail_center_queue_overlay_and_info() {
     assert_eq!(h.toast(), Some("已切换片库来源：Jellyfin"));
     let texts = h.frame();
     assert!(has_text(&texts, "潮汐观测站"));
-    assert!(has_text(&texts, "TIDAL STATION"));
     assert!(has_text(&texts, "JELLYFIN 片库 · NO. 01"));
     assert!(
         has_text(&texts, "Jellyfin 片库"),
@@ -515,9 +514,6 @@ fn source_switch_updates_rail_center_queue_overlay_and_info() {
     );
     assert!(!has_text(&texts, "静默频率"));
     assert!(!has_text(&texts, "北岸档案"));
-    assert!(has_text(&texts, "3 部影片"));
-    assert!(has_text(&texts, "内置插件 · 演示"));
-    assert!(has_text(&texts, "远程来源"));
     assert!(!has_text(&texts, "雾港"), "切换后队列不应残留本地影片");
 
     // 切到 Bilibili
@@ -528,7 +524,6 @@ fn source_switch_updates_rail_center_queue_overlay_and_info() {
     assert!(has_text(&texts, "厨房里的物理课"));
     assert!(has_text(&texts, "BILIBILI 片库 · NO. 01"));
     assert!(has_text(&texts, "Bilibili 片库"));
-    assert!(has_text(&texts, "2 部影片"));
     assert!(has_text(&texts, "城市骑行日记"));
 
     // 切回本地：恢复 8 部演示片库与本地文案
@@ -539,7 +534,6 @@ fn source_switch_updates_rail_center_queue_overlay_and_info() {
     assert!(has_text(&texts, "雾港"));
     assert!(has_text(&texts, "本地典藏 · NO. 01"));
     assert!(has_text(&texts, "仅本机"));
-    assert!(has_text(&texts, "24 部影片"));
 
     // 切到 Jellyfin 后打开片库 Overlay：计数与底栏来源联动，空态文案为通用文案
     h.click_text(|t| t == "Jellyfin");
@@ -600,4 +594,79 @@ fn plugin_panel_fits_smaller_windows_and_blocks_underlay() {
         harness.click(Pos2::new(128.0, 172.0));
         assert!(!harness.state.library.open, "{w}x{h} 面板打开时不应点穿");
     }
+}
+
+#[test]
+fn local_plugin_dialog_manages_multiple_directories() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = reset_world();
+    let mut h = Harness::new();
+
+    // 左栏底部不再有「导入文件夹」按钮；本地插件通过片库来源管理配置目录。
+    let texts = h.frame();
+    assert!(!has_text(&texts, "导入文件夹"));
+    h.click_text(|t| t == "管理");
+    assert!(h.state.plugins_open);
+    let texts = h.frame();
+    assert!(has_text(&texts, "设置目录"), "本地插件按钮应改为设置目录");
+    assert!(has_text_containing(&texts, "设置目录"));
+    let l = h.plugin_layout();
+    h.click(l.actions[0].center());
+    assert!(
+        h.state.local_dialog.is_some(),
+        "点击设置目录应打开本地目录配置"
+    );
+    let texts = h.frame();
+    assert!(has_text(&texts, "本地片库目录"));
+    assert!(has_text_containing(&texts, "支持添加多个视频文件夹"));
+    assert!(has_text_containing(&texts, "还没有添加目录"));
+
+    // 添加多个目录：列表逐项显示、可单独移除。
+    h.state.local_dialog.as_mut().unwrap().dirs =
+        vec!["/tmp/library-a".to_owned(), "/tmp/library-b".to_owned()];
+    let texts = h.frame();
+    assert!(has_text(&texts, "已添加目录 · 2"));
+    assert!(has_text(&texts, "/tmp/library-a"));
+    assert!(has_text(&texts, "/tmp/library-b"));
+    let local = moban_player::ui::local::layout(h.screen(), h.state.local_dialog.as_ref().unwrap());
+    assert_eq!(local.rows.len(), 2);
+    h.click(local.deletes[0].center());
+    assert_eq!(
+        h.state.local_dialog.as_ref().unwrap().dirs,
+        vec!["/tmp/library-b".to_owned()]
+    );
+
+    // 清空目录时保存按钮不可用；点击不会关闭对话框。
+    h.state.local_dialog.as_mut().unwrap().dirs.clear();
+    let local = moban_player::ui::local::layout(h.screen(), h.state.local_dialog.as_ref().unwrap());
+    h.click(local.submit.center());
+    assert!(h.state.local_dialog.is_some());
+    assert!(h.state.local_dirs.is_empty());
+
+    // 填入多个目录后保存：模型保存目录列表并关闭对话框。
+    h.state.local_dialog.as_mut().unwrap().dirs =
+        vec!["/tmp/library-a".to_owned(), "/tmp/library-b".to_owned()];
+    let local = moban_player::ui::local::layout(h.screen(), h.state.local_dialog.as_ref().unwrap());
+    h.click(local.submit.center());
+    assert!(h.state.local_dialog.is_none());
+    assert_eq!(
+        h.state.local_dirs,
+        vec!["/tmp/library-a".to_owned(), "/tmp/library-b".to_owned()]
+    );
+    assert!(h.state.plugins_open);
+
+    // Esc 关闭目录对话框但不关闭插件面板。
+    let l = h.plugin_layout();
+    h.click(l.actions[0].center());
+    assert!(h.state.local_dialog.is_some());
+    h.key(Key::Escape);
+    assert!(h.state.local_dialog.is_none());
+    assert!(h.state.plugins_open);
+
+    // 配置快照保留多个本地目录。
+    let cfg = h.state.capture_config();
+    assert_eq!(
+        cfg.local_dirs,
+        vec!["/tmp/library-a".to_owned(), "/tmp/library-b".to_owned()]
+    );
 }

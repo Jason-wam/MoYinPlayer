@@ -46,6 +46,7 @@ const EMPTY_PAD_X: f32 = 20.0;
 const SEARCH_PLACEHOLDER: &str = "搜索片名、导演或文件名…";
 const SEARCH_PLACEHOLDER_BILI: &str = "搜索 B 站视频、UP 主…";
 const SEARCH_PLACEHOLDER_DOUYIN: &str = "搜索抖音视频、作者…";
+const SEARCH_PLACEHOLDER_HONGGUO: &str = "搜索红果短剧名称，按 Enter 搜索…";
 const EMPTY_TEXT: &str = "没有找到匹配的本地影片。";
 const FOOT_KEYS: &str = "↑ ↓ 选择 · Enter / 双击 播放 · Esc 关闭";
 const FOOT_LOCAL: &str = "仅搜索本机文件";
@@ -213,7 +214,12 @@ fn metrics(painter: &egui::Painter, screen: Rect, list_len: usize) -> Metrics {
         .size()
         .y;
 
-    let header_lh = title_lh.max(count_lh);
+    let active_source = crate::model::plugin::active();
+    let multi_line = matches!(
+        active_source,
+        crate::model::plugin::SourceId::DouyinJingxuan | crate::model::plugin::SourceId::Hongguo
+    );
+    let header_lh = title_lh.max(count_lh) + if multi_line { 20.0 } else { 0.0 };
     let top_h = TOP_PAD_Y * 2.0 + INPUT_H + 1.0;
     let title_h = TITLE_PAD_TOP + header_lh + TITLE_PAD_BOTTOM;
     let foot_h = 1.0 + FOOT_PAD_TOP + foot_lh + FOOT_PAD_BOTTOM;
@@ -330,9 +336,11 @@ fn draw_compact(v: &mut View, screen: Rect) {
     if close_clicked {
         v.push(PlaybackAction::CloseLibrary);
     }
+    let manual_search = library_manual_search(&v.state.library);
+    let search_right = close_rect.left() - 12.0 - if manual_search { 52.0 } else { 0.0 };
     let search_rect = Rect::from_min_max(
         Pos2::new(panel.left() + 48.0, top_center_y - INPUT_H * 0.5),
-        Pos2::new(close_rect.left() - 12.0, top_center_y + INPUT_H * 0.5),
+        Pos2::new(search_right, top_center_y + INPUT_H * 0.5),
     );
     let p = v.painter();
     if close_hover > 0.0 {
@@ -360,13 +368,7 @@ fn draw_compact(v: &mut View, screen: Rect) {
         .font(theme::regular(16.0))
         .text_color(theme::INK)
         .hint_text(
-            egui::RichText::new(if v.state.library.bili_mode() {
-                SEARCH_PLACEHOLDER_BILI
-            } else if v.state.library.douyin_mode() {
-                SEARCH_PLACEHOLDER_DOUYIN
-            } else {
-                SEARCH_PLACEHOLDER
-            })
+            egui::RichText::new(library_search_placeholder(&v.state.library))
             .font(theme::regular(16.0))
             .color(theme::INK_4),
         )
@@ -381,6 +383,16 @@ fn draw_compact(v: &mut View, screen: Rect) {
     if query != v.state.library.query {
         v.push(PlaybackAction::SetLibraryQuery(query));
     }
+    if manual_search {
+        let submit_rect = Rect::from_min_max(
+            Pos2::new(search_rect.right() + 6.0, top_center_y - 14.0),
+            Pos2::new(close_rect.left() - 10.0, top_center_y + 14.0),
+        );
+        let clicked = draw_search_submit(v, submit_rect, "library-search-submit-compact");
+        if clicked {
+            v.push(PlaybackAction::SubmitLibrarySearch);
+        }
+    }
     let p = v.painter();
 
     // ── 题头：分类标题/面包屑 + 命中计数 ────────────────────────────
@@ -393,6 +405,8 @@ fn draw_compact(v: &mut View, screen: Rect) {
         draw_bili_header(v, title_area, entries.len());
     } else if v.state.library.douyin_mode() {
         draw_douyin_header(v, title_area, entries.len());
+    } else if v.state.library.hongguo_mode() {
+        draw_hongguo_header(v, title_area, entries.len());
     } else if browsing {
         let crumbs = v.state.library.breadcrumb();
         let count_text = v
@@ -609,7 +623,13 @@ fn draw_compact(v: &mut View, screen: Rect) {
 
             match entry {
                 LibraryEntry::Film(film) => {
-                    draw::image(v.ui, v.assets.film_for(film), thumb_rect, 6);
+                    draw::image_cover_texture(
+                        v.ui,
+                        v.assets,
+                        v.assets.film_for(film),
+                        thumb_rect,
+                        6,
+                    );
                     let p = v.painter().with_clip_rect(clip);
                     p.rect_stroke(
                         thumb_rect,
@@ -1193,9 +1213,11 @@ fn draw_wide_topbar(v: &mut View, m: &WideMetrics) {
         draw::mix(theme::INK_3, theme::INK, close_hover),
     );
 
+    let manual_search = library_manual_search(&v.state.library);
+    let text_right = m.top_input.right() - 12.0 - if manual_search { 52.0 } else { 0.0 };
     let text_rect = Rect::from_min_max(
         Pos2::new(m.top_input.left() + 36.0, m.top_input.top() + 5.0),
-        Pos2::new(m.top_input.right() - 12.0, m.top_input.bottom() - 5.0),
+        Pos2::new(text_right, m.top_input.bottom() - 5.0),
     );
     let mut query = v.state.library.query.clone();
     let edit = egui::TextEdit::singleline(&mut query)
@@ -1219,6 +1241,16 @@ fn draw_wide_topbar(v: &mut View, m: &WideMetrics) {
     }
     if query != v.state.library.query {
         v.push(PlaybackAction::SetLibraryQuery(query));
+    }
+    if manual_search {
+        let submit_rect = Rect::from_min_max(
+            Pos2::new(text_rect.right() + 6.0, m.top_input.center().y - 14.0),
+            Pos2::new(m.top_input.right() - 8.0, m.top_input.center().y + 14.0),
+        );
+        let clicked = draw_search_submit(v, submit_rect, "library-search-submit-wide");
+        if clicked {
+            v.push(PlaybackAction::SubmitLibrarySearch);
+        }
     }
 
     let p = v.painter();
@@ -1332,8 +1364,11 @@ fn draw_sidebar(v: &mut View, m: &WideMetrics) {
         StrokeKind::Inside,
     );
     let inner = m.sidebar.shrink2(Vec2::new(10.0, 12.0));
+    let jingxuan_mode = v.state.library.douyin_jingxuan_mode();
     let caption = if v.state.library.bili_mode() {
         "B 站浏览"
+    } else if jingxuan_mode {
+        "抖音精选"
     } else if v.state.library.douyin_mode() {
         "抖音浏览"
     } else if v.state.library.has_server_tree() {
@@ -1353,8 +1388,14 @@ fn draw_sidebar(v: &mut View, m: &WideMetrics) {
         theme::INK_4,
         HAlign::Left,
     );
-    let row_h = 34.0;
-    let gap = 3.0;
+    let gap = if jingxuan_mode { 2.0 } else { 3.0 };
+    let row_h = if jingxuan_mode {
+        let count = crate::media::douyin::JINGXUAN_CATEGORIES.len() as f32;
+        let avail = (inner.bottom() - (inner.top() + 20.0)).max(0.0);
+        ((avail - (count - 1.0) * gap) / count).clamp(16.0, 34.0)
+    } else {
+        34.0
+    };
     let mut y = inner.top() + 20.0;
     let row_rect = |y: f32| -> Rect {
         Rect::from_min_size(Pos2::new(inner.left(), y), Vec2::new(inner.width(), row_h))
@@ -1428,6 +1469,25 @@ fn draw_sidebar(v: &mut View, m: &WideMetrics) {
                     None,
                 );
             }
+        }
+    } else if jingxuan_mode {
+        let selected = v.state.library.douyin.jingxuan_category_index;
+        for (i, category) in crate::media::douyin::JINGXUAN_CATEGORIES.iter().enumerate() {
+            push_row(
+                v,
+                &mut y,
+                format!("jingxuan-cat:{i}"),
+                if i == 0 {
+                    Icon::MonitorPlay
+                } else {
+                    Icon::Play
+                },
+                category.label,
+                None,
+                i == selected,
+                0.0,
+                Some(PlaybackAction::SetDouyinJingxuanCategory(i)),
+            );
         }
     } else if v.state.library.douyin_mode() {
         let tab = v.state.library.douyin.tab;
@@ -1564,6 +1624,11 @@ fn draw_wide_header(v: &mut View, m: &WideMetrics, shown: usize, browsing: bool)
             .library
             .douyin_summary()
             .unwrap_or_else(|| format!("{shown} 部"))
+    } else if v.state.library.hongguo_mode() {
+        v.state
+            .library
+            .hongguo_summary()
+            .unwrap_or_else(|| format!("{shown} 部"))
     } else if browsing {
         v.state
             .library
@@ -1616,7 +1681,11 @@ fn draw_wide_header(v: &mut View, m: &WideMetrics, shown: usize, browsing: bool)
     if v.state.library.bili_mode() {
         let query = v.state.library.query.trim().to_owned();
         if !query.is_empty() {
-            let text = format!("B 站全站搜索「{query}」");
+            let text = if v.state.library.search_submitted {
+                format!("B 站全站搜索「{query}」")
+            } else {
+                format!("B 站 · 输入「{query}」后按 Enter 搜索")
+            };
             draw_wide_title(&p, left, right, row, &text);
             return;
         }
@@ -1654,12 +1723,68 @@ fn draw_wide_header(v: &mut View, m: &WideMetrics, shown: usize, browsing: bool)
 
     if v.state.library.douyin_mode() {
         let query = v.state.library.query.trim().to_owned();
-        let text = if query.is_empty() {
-            format!("抖音 · {}", v.state.library.douyin.tab.label())
-        } else {
+        let text = if !query.is_empty() {
             format!("抖音全站搜索「{query}」")
+        } else if v.state.library.douyin_jingxuan_mode() {
+            format!(
+                "抖音精选 · {}",
+                v.state.library.douyin.jingxuan_category().label
+            )
+        } else {
+            format!("抖音 · {}", v.state.library.douyin.tab.label())
         };
         draw_wide_title(&p, left, right, row, &text);
+        return;
+    }
+
+    if v.state.library.hongguo_mode() {
+        let query = v.state.library.query.trim().to_owned();
+        if !query.is_empty() {
+            let text = if v.state.library.search_submitted {
+                format!("红果短剧搜索「{query}」")
+            } else {
+                format!("红果短剧 · 输入「{query}」后按 Enter 搜索")
+            };
+            draw_wide_title(&p, left, right, row, &text);
+            return;
+        }
+        let title = "红果短剧";
+        let title_w = draw::layout(&p, title, theme::medium(15.0), theme::INK, 0.0)
+            .size()
+            .x;
+        draw_wide_title(&p, left, (left + title_w + 2.0).min(right), row, title);
+        let mut x = left + title_w + 16.0;
+        let selected = v.state.library.hongguo.channel_index;
+        for (i, channel) in crate::media::hongguo::HONGGUO_CHANNELS.iter().enumerate() {
+            let active = i == selected;
+            let font = if active {
+                theme::medium(12.5)
+            } else {
+                theme::regular(12.5)
+            };
+            let label_g = draw::layout(&v.painter(), channel, font.clone(), theme::INK_2, 0.0);
+            let w = label_g.size().x + 4.0;
+            if x + w > right {
+                break;
+            }
+            let rect = Rect::from_min_size(Pos2::new(x, row.top() + 1.0), Vec2::new(w, row.height() - 2.0));
+            let (hover, clicked) = v.click(("library-hongguo-channel-wide", i), rect);
+            if clicked {
+                v.push(PlaybackAction::SetHongguoChannel(i));
+            }
+            let base = if active { theme::ACCENT_2 } else { theme::INK_3 };
+            let color = if active { base } else { draw::mix(base, theme::INK, hover) };
+            let p = v.painter();
+            draw::galley_in(&p, rect, label_g, color, HAlign::Center);
+            if active {
+                p.rect_filled(
+                    Rect::from_min_size(Pos2::new(x + 1.0, rect.bottom() - 2.0), Vec2::new(w - 4.0, 2.0)),
+                    CornerRadius::same(1),
+                    theme::ACCENT,
+                );
+            }
+            x += w + 12.0;
+        }
         return;
     }
 
@@ -1875,7 +2000,7 @@ fn draw_wide_card(
 
     match entry {
         LibraryEntry::Film(film) => {
-            draw::image(v.ui, v.assets.film_for(film), thumb, 9);
+            draw::image_cover_texture(v.ui, v.assets, v.assets.film_for(film), thumb, 9);
             let p = v.painter().with_clip_rect(clip);
             p.rect_stroke(
                 thumb,
@@ -2228,7 +2353,7 @@ fn draw_wide_detail(v: &mut View, m: &WideMetrics, entries: &[LibraryEntry]) {
                 inner.min,
                 Vec2::new(inner.width(), inner.width() * 9.0 / 16.0),
             );
-            draw::image(v.ui, v.assets.film_for(film), cover, 10);
+            draw::image_cover_texture(v.ui, v.assets, v.assets.film_for(film), cover, 10);
             let p = v.painter().with_clip_rect(m.detail);
             p.rect_stroke(
                 cover,
@@ -2666,9 +2791,38 @@ fn library_search_placeholder(library: &crate::model::library::LibraryOverlay) -
         SEARCH_PLACEHOLDER_BILI
     } else if library.douyin_mode() {
         SEARCH_PLACEHOLDER_DOUYIN
+    } else if library.hongguo_mode() {
+        SEARCH_PLACEHOLDER_HONGGUO
     } else {
         SEARCH_PLACEHOLDER
     }
+}
+
+fn library_manual_search(library: &crate::model::library::LibraryOverlay) -> bool {
+    library.bili_mode() || library.hongguo_mode()
+}
+
+/// 手动搜索来源（B 站 / 红果短剧）的小号「搜索」按钮。
+fn draw_search_submit(v: &mut View, rect: Rect, key: &'static str) -> bool {
+    let (hover, clicked) = v.click(key, rect);
+    let p = v.painter();
+    let fill = draw::mix(theme::accent_soft(), theme::accent_line(), hover);
+    p.rect_filled(rect, CornerRadius::same(8), fill);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, theme::accent_line()),
+        StrokeKind::Inside,
+    );
+    let color = draw::mix(theme::ACCENT, theme::INK, 0.35 * hover);
+    draw::galley_in(
+        &p,
+        rect,
+        draw::layout(&p, "搜索", theme::medium(12.0), color, 0.0),
+        color,
+        HAlign::Center,
+    );
+    clicked
 }
 
 fn empty_text() -> &'static str {
@@ -2784,12 +2938,96 @@ fn draw_breadcrumbs(v: &mut View, area: Rect, crumbs: &[(Vec<String>, String)]) 
     }
 }
 
+fn draw_hongguo_header(v: &mut View, area: Rect, shown: usize) {
+    let summary = v
+        .state
+        .library
+        .hongguo_summary()
+        .unwrap_or_else(|| format!("{shown} 部"));
+    let p = v.painter();
+    let line_h = (area.height() - 20.0).max(14.0);
+    let top = Rect::from_min_size(area.min, Vec2::new(area.width(), line_h));
+    let query = v.state.library.query.trim().to_owned();
+    let title = if query.is_empty() {
+        format!("红果短剧 · {}", v.state.library.hongguo.channel())
+    } else if v.state.library.search_submitted {
+        format!("红果短剧搜索「{query}」")
+    } else {
+        "红果短剧 · 按 Enter 搜索".to_owned()
+    };
+    let summary_w = draw::layout(&p, &summary, theme::mono(10.0), theme::INK_4, 1.0)
+        .size()
+        .x;
+    draw::galley_in(
+        &p,
+        top,
+        draw::layout(&p, &summary, theme::mono(10.0), theme::INK_4, 1.0),
+        theme::INK_4,
+        HAlign::Right,
+    );
+    let right = (top.right() - summary_w - 10.0).max(top.left() + 20.0);
+    let title_g = draw::layout_elided(
+        &p,
+        &title,
+        theme::medium(12.0),
+        theme::INK_2,
+        0.0,
+        (right - top.left()).max(20.0),
+    );
+    draw::galley_in(&p, top, title_g, theme::INK_2, HAlign::Left);
+    if !query.is_empty() {
+        return;
+    }
+    let strip = Rect::from_min_max(
+        Pos2::new(area.left(), area.top() + line_h - 2.0),
+        Pos2::new(area.right(), area.bottom()),
+    );
+    let selected = v.state.library.hongguo.channel_index;
+    let mut x = strip.left();
+    let gap = 10.0;
+    for (i, channel) in crate::media::hongguo::HONGGUO_CHANNELS.iter().enumerate() {
+        let active = i == selected;
+        let font = if active {
+            theme::medium(11.0)
+        } else {
+            theme::regular(11.0)
+        };
+        let label_g = draw::layout(&v.painter(), channel, font.clone(), theme::INK_2, 0.0);
+        let text_w = label_g.size().x;
+        let w = text_w + 4.0;
+        if x + w > strip.right() + 0.5 {
+            break;
+        }
+        let rect = Rect::from_min_size(Pos2::new(x, strip.top()), Vec2::new(w, strip.height()));
+        let (hover, clicked) = v.click(("library-hongguo-channel", i), rect);
+        if clicked {
+            v.push(PlaybackAction::SetHongguoChannel(i));
+        }
+        let base = if active { theme::ACCENT_2 } else { theme::INK_3 };
+        let color = if active { base } else { draw::mix(base, theme::INK, hover) };
+        let p = v.painter();
+        draw::galley_in(&p, rect, label_g, color, HAlign::Center);
+        if active {
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(x + 1.0, strip.bottom() - 2.0), Vec2::new(text_w, 2.0)),
+                CornerRadius::same(1),
+                theme::ACCENT,
+            );
+        }
+        x += w + gap;
+    }
+}
+
 fn draw_douyin_header(v: &mut View, area: Rect, shown: usize) {
     let summary = v
         .state
         .library
         .douyin_summary()
         .unwrap_or_else(|| format!("{shown} 部"));
+    if v.state.library.douyin_jingxuan_mode() {
+        draw_douyin_jingxuan_header(v, area, &summary);
+        return;
+    }
     let p = v.painter();
     let summary_w = draw::layout(&p, &summary, theme::mono(10.0), theme::INK_4, 1.0)
         .size()
@@ -2888,7 +3126,11 @@ fn draw_bili_header(v: &mut View, area: Rect, shown: usize) {
     let right = (area.right() - summary_w - 12.0).max(area.left() + 20.0);
     let query = v.state.library.query.trim().to_owned();
     if !query.is_empty() {
-        let text = format!("B 站全站搜索「{query}」");
+        let text = if v.state.library.search_submitted {
+            format!("B 站全站搜索「{query}」")
+        } else {
+            "B 站 · 输入关键词后按 Enter 搜索".to_owned()
+        };
         let galley = draw::layout_elided(
             &v.painter(),
             &text,
@@ -2995,6 +3237,8 @@ fn foot_right_text(library: &crate::model::library::LibraryOverlay) -> String {
         "Bilibili · 按需加载".to_owned()
     } else if library.douyin_mode() {
         "抖音 · 按需加载".to_owned()
+    } else if library.hongguo_mode() {
+        "红果短剧 · 按需加载".to_owned()
     } else if source.is_local() {
         if crate::model::film::using_remote_library() {
             "来源：网络串流".to_owned()
@@ -3038,4 +3282,95 @@ fn scrim_clicked(ui: &mut egui::Ui, screen: Rect, panel: Rect) -> bool {
         hit |= response.clicked();
     }
     hit
+}
+
+/// 紧凑布局下的抖音精选题头：第一行标题 + 数量，第二行分类标签。
+fn draw_douyin_jingxuan_header(v: &mut View, area: Rect, summary: &str) {
+    let p = v.painter();
+    let line_h = (area.height() - 20.0).max(14.0);
+    let top = Rect::from_min_size(area.min, Vec2::new(area.width(), line_h));
+    let query = v.state.library.query.trim().to_owned();
+    let title = if query.is_empty() {
+        format!(
+            "抖音精选 · {}",
+            v.state.library.douyin.jingxuan_category().label
+        )
+    } else {
+        format!("抖音全站搜索「{query}」")
+    };
+    let summary_w = draw::layout(&p, summary, theme::mono(10.0), theme::INK_4, 1.0)
+        .size()
+        .x;
+    draw::galley_in(
+        &p,
+        top,
+        draw::layout(&p, summary, theme::mono(10.0), theme::INK_4, 1.0),
+        theme::INK_4,
+        HAlign::Right,
+    );
+    let right = (top.right() - summary_w - 10.0).max(top.left() + 20.0);
+    let title_g = draw::layout_elided(
+        &p,
+        &title,
+        theme::medium(12.0),
+        theme::INK_2,
+        0.0,
+        (right - top.left()).max(20.0),
+    );
+    draw::galley_in(&p, top, title_g, theme::INK_2, HAlign::Left);
+    if !query.is_empty() {
+        return;
+    }
+    let strip = Rect::from_min_max(
+        Pos2::new(area.left(), area.top() + line_h - 2.0),
+        Pos2::new(area.right(), area.bottom()),
+    );
+    let selected = v.state.library.douyin.jingxuan_category_index;
+    let mut x = strip.left();
+    let gap = 7.0;
+    for (i, category) in crate::media::douyin::JINGXUAN_CATEGORIES.iter().enumerate() {
+        let active = i == selected;
+        let font = if active {
+            theme::medium(11.0)
+        } else {
+            theme::regular(11.0)
+        };
+        let label_g = draw::layout(
+            &v.painter(),
+            category.label,
+            font.clone(),
+            theme::INK_2,
+            0.0,
+        );
+        let text_w = label_g.size().x;
+        let w = text_w + 2.0;
+        if x + w > strip.right() + 0.5 {
+            break;
+        }
+        let rect = Rect::from_min_size(Pos2::new(x, strip.top()), Vec2::new(w, strip.height()));
+        let (hover, clicked) = v.click(("library-jingxuan-cat", i), rect);
+        if clicked {
+            v.push(PlaybackAction::SetDouyinJingxuanCategory(i));
+        }
+        let base = if active {
+            theme::ACCENT_2
+        } else {
+            theme::INK_3
+        };
+        let color = if active {
+            base
+        } else {
+            draw::mix(base, theme::INK, hover)
+        };
+        let p = v.painter();
+        draw::galley_in(&p, rect, label_g, color, HAlign::Left);
+        if active {
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(x, strip.bottom() - 2.0), Vec2::new(text_w, 2.0)),
+                CornerRadius::same(1),
+                theme::ACCENT,
+            );
+        }
+        x += w + gap;
+    }
 }

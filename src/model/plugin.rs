@@ -1,4 +1,4 @@
-//! 片库来源插件：内置「本地片库 / Jellyfin / Emby / Bilibili / 抖音 / SMB 局域网共享」六个来源。
+//! 片库来源插件：内置「本地片库 / Jellyfin / Emby / Bilibili / 抖音 / SMB 局域网共享 / 抖音精选 / 红果短剧」八个来源。
 //!
 //! P1 先落地来源注册表、启用状态、来源切换与演示条目（不发起任何网络请求）；
 //! 后续 P3–P6 在同一个 [`SourceId`] 与来源抽象上接入真实登录、片库拉取与播放。
@@ -18,16 +18,20 @@ pub enum SourceId {
     Bilibili,
     Douyin,
     Smb,
+    DouyinJingxuan,
+    Hongguo,
 }
 
 impl SourceId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Local,
         Self::Jellyfin,
         Self::Emby,
         Self::Bilibili,
         Self::Douyin,
         Self::Smb,
+        Self::DouyinJingxuan,
+        Self::Hongguo,
     ];
 
     pub const fn index(self) -> usize {
@@ -38,6 +42,8 @@ impl SourceId {
             Self::Bilibili => 3,
             Self::Douyin => 4,
             Self::Smb => 5,
+            Self::DouyinJingxuan => 6,
+            Self::Hongguo => 7,
         }
     }
 
@@ -63,6 +69,8 @@ impl SourceId {
             Self::Bilibili => "Bilibili",
             Self::Douyin => "抖音",
             Self::Smb => "SMB / 局域网共享",
+            Self::DouyinJingxuan => "抖音精选",
+            Self::Hongguo => "红果短剧",
         }
     }
 
@@ -75,6 +83,8 @@ impl SourceId {
             Self::Bilibili => "Bilibili",
             Self::Douyin => "抖音",
             Self::Smb => "SMB",
+            Self::DouyinJingxuan => "抖音精选",
+            Self::Hongguo => "红果",
         }
     }
 
@@ -86,6 +96,8 @@ impl SourceId {
             Self::Bilibili => "扫码登录，同步收藏与稍后再看",
             Self::Douyin => "粘贴网页端 Cookie，按需浏览推荐 / 搜索 / 历史 / 收藏",
             Self::Smb => "连接多个局域网 SMB 共享文件夹",
+            Self::DouyinJingxuan => "浏览抖音精选中长视频，按分类刷精选内容",
+            Self::Hongguo => "免登录浏览红果短剧推荐、搜索与分集播放",
         }
     }
 
@@ -97,6 +109,8 @@ impl SourceId {
             Self::Bilibili => "扫码登录",
             Self::Douyin => "填写 Cookie",
             Self::Smb => "管理共享",
+            Self::DouyinJingxuan => "填写 Cookie",
+            Self::Hongguo => "免登录浏览",
         }
     }
 
@@ -109,6 +123,8 @@ impl SourceId {
             Self::Bilibili => "BILIBILI 片库",
             Self::Douyin => "抖音 片库",
             Self::Smb => "SMB 片库",
+            Self::DouyinJingxuan => "抖音精选",
+            Self::Hongguo => "红果短剧",
         }
     }
 
@@ -121,6 +137,8 @@ impl SourceId {
             Self::Bilibili => "Bilibili 片库",
             Self::Douyin => "抖音 片库",
             Self::Smb => "SMB 片库",
+            Self::DouyinJingxuan => "抖音精选",
+            Self::Hongguo => "红果短剧",
         }
     }
 
@@ -133,13 +151,15 @@ impl SourceId {
             Self::Bilibili => "P5",
             Self::Douyin => "P8",
             Self::Smb => "内置",
+            Self::DouyinJingxuan => "内置",
+            Self::Hongguo => "内置",
         }
     }
 
     /// 插件面板底部展示的接入说明。
     pub const fn setup_hint(self) -> &'static str {
         match self {
-            Self::Local => "本地片库始终启用，可扫描本机文件夹并离线播放。",
+            Self::Local => "点击「设置目录」添加多个本地视频文件夹；保存后合并扫描为一个片库，离线可用。",
             Self::Jellyfin => "填写服务器地址与账号（或 API Key），测试连接后同步电影库并直连播放；凭据仅保存在本机用户目录。",
             Self::Emby => "填写服务器地址与账号（或 API Key），测试连接后同步电影库并直连播放；凭据仅保存在本机用户目录。",
             Self::Bilibili => {
@@ -151,6 +171,12 @@ impl SourceId {
             Self::Smb => {
                 "点击「管理共享」添加多个局域网 SMB 设备或共享文件夹（主机、共享名、可选子目录与账号）；macOS / Windows 自动挂载并扫描，密码仅保存在本机用户目录。"
             }
+            Self::DouyinJingxuan => {
+                "浏览抖音精选 App 的中长视频推荐，支持全部 / 公开课 / 知识 / 影视 / 音乐等分类；复用抖音插件的网页端 Cookie 登录态，无需单独登录。"
+            }
+            Self::Hongguo => {
+                "无需登录即可浏览红果短剧推荐频道、搜索短剧，并读取完整分集目录在线播放；剧集列表与封面按需加载。"
+            }
         }
     }
 }
@@ -159,7 +185,7 @@ impl SourceId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PluginConfig {
     /// 顺序与 [`SourceId::ALL`] 一致；本地片库始终启用。
-    pub enabled: [bool; 6],
+    pub enabled: [bool; 8],
     pub active: SourceId,
 }
 
@@ -167,14 +193,14 @@ impl Default for PluginConfig {
     fn default() -> Self {
         Self {
             // 内置在线插件默认启用（状态为「待配置 / 未登录」），演示片库可直接切换预览。
-            enabled: [true, true, true, true, true, true],
+            enabled: [true; 8],
             active: SourceId::Local,
         }
     }
 }
 
 static REGISTRY: RwLock<PluginConfig> = RwLock::new(PluginConfig {
-    enabled: [true, true, true, true, true, true],
+    enabled: [true; 8],
     active: SourceId::Local,
 });
 
@@ -219,7 +245,7 @@ pub fn toggle(source: SourceId) -> bool {
 }
 
 /// 从持久化配置恢复启停与当前来源：本地始终启用；当前来源被停用时回退本地。
-pub fn restore(active: SourceId, enabled: [bool; 6]) {
+pub fn restore(active: SourceId, enabled: [bool; 8]) {
     let mut next = enabled;
     next[SourceId::Local.index()] = true;
     let active = if next[active.index()] {
@@ -291,11 +317,12 @@ pub fn status_short(source: SourceId) -> &'static str {
             super::bilibili::BilibiliStatus::Expired { .. } => "需登录",
             super::bilibili::BilibiliStatus::Unconfigured => "未登录",
         },
-        SourceId::Douyin => match super::douyin::status() {
+        SourceId::Douyin | SourceId::DouyinJingxuan => match super::douyin::status() {
             super::douyin::DouyinStatus::LoggedIn { .. } => "已登录",
             super::douyin::DouyinStatus::Expired { .. } => "需登录",
             super::douyin::DouyinStatus::Unconfigured => "未登录",
         },
+        SourceId::Hongguo => "免登录",
         SourceId::Smb => match super::smb::status() {
             super::smb::SmbStatus::Unconfigured => "待配置",
             super::smb::SmbStatus::Configured => "待扫描",
@@ -336,13 +363,14 @@ pub fn status_detail(source: SourceId) -> String {
             super::bilibili::BilibiliStatus::Expired { .. } => "已启用 · 登录已过期".to_owned(),
             super::bilibili::BilibiliStatus::Unconfigured => "已启用 · 未登录".to_owned(),
         },
-        SourceId::Douyin => match super::douyin::status() {
+        SourceId::Douyin | SourceId::DouyinJingxuan => match super::douyin::status() {
             super::douyin::DouyinStatus::LoggedIn { nickname, .. } => {
                 format!("已登录 · {nickname} · 按需加载")
             }
             super::douyin::DouyinStatus::Expired { .. } => "已启用 · 登录已过期".to_owned(),
             super::douyin::DouyinStatus::Unconfigured => "已启用 · 未登录".to_owned(),
         },
+        SourceId::Hongguo => "已启用 · 免登录 · 按需加载".to_owned(),
         SourceId::Smb => {
             let shares = super::smb::prefs().shares.len();
             match super::smb::status() {
@@ -589,6 +617,53 @@ const DOUYIN_FILMS: [Film; 2] = [
     },
 ];
 
+const DOUYIN_JINGXUAN_FILMS: [Film; 2] = [
+    Film {
+        id: "douyin-jingxuan-demo-knowledge",
+        cn: "为什么火箭要斜着发射",
+        en: "",
+        img: "placeholder.jpg",
+        alt: "《为什么火箭要斜着发射》演示封面",
+        year: 2026,
+        director: "抖音精选作者 · 演示",
+        genre: "知识",
+        duration: 1260,
+        progress: 0,
+        res: "1080P",
+        spec: "抖音精选 · MP4 直链",
+        audio: "AAC 2.0",
+        size: "—",
+        rating: "—",
+        file: "douyin-jingxuan-demo-1.mp4",
+        path: "https://www.douyin.com/video/demo-jx-1",
+        sub: "演示条目 · 打开后动态加载精选",
+        want: false,
+        chapters: MAIN_CHAPTER,
+    },
+    Film {
+        id: "douyin-jingxuan-demo-film",
+        cn: "深海纪录片 · 蓝鲸之歌",
+        en: "",
+        img: "placeholder.jpg",
+        alt: "《深海纪录片 · 蓝鲸之歌》演示封面",
+        year: 2026,
+        director: "抖音精选作者 · 演示",
+        genre: "影视",
+        duration: 1800,
+        progress: 0,
+        res: "1080P",
+        spec: "抖音精选 · MP4 直链",
+        audio: "AAC 2.0",
+        size: "—",
+        rating: "—",
+        file: "douyin-jingxuan-demo-2.mp4",
+        path: "https://www.douyin.com/video/demo-jx-2",
+        sub: "演示条目 · 打开后动态加载精选",
+        want: false,
+        chapters: MAIN_CHAPTER,
+    },
+];
+
 const SMB_FILMS: [Film; 2] = [
     Film {
         id: "smb-demo-nas",
@@ -645,5 +720,7 @@ pub fn mock_films(source: SourceId) -> Option<&'static [Film]> {
         SourceId::Bilibili => Some(&BILIBILI_FILMS),
         SourceId::Douyin => Some(&DOUYIN_FILMS),
         SourceId::Smb => Some(&SMB_FILMS),
+        SourceId::DouyinJingxuan => Some(&DOUYIN_JINGXUAN_FILMS),
+        SourceId::Hongguo => None,
     }
 }

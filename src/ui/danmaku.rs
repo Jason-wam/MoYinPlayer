@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{Color32, FontId, Painter, Pos2, Rect};
 
-use crate::model::danmaku::{DanmakuItem, DanmakuState};
+use crate::model::danmaku::{DanmakuItem, DanmakuSettings, DanmakuState};
+use crate::model::text::normalize_display_text;
 use crate::theme;
 use crate::ui::draw;
 
@@ -40,10 +41,66 @@ struct DanmakuPlan {
     frame_w_bits: u32,
     frame_h_bits: u32,
     scale_bits: u32,
+    area: u8,
+    density: u8,
     show_scrolling: bool,
     show_top: bool,
     show_bottom: bool,
     plans: Vec<Option<PlannedDanmaku>>,
+}
+
+/// 弹幕在当前放映框内的可用轨道布局：受「显示区域」与「密度」共同约束。
+#[derive(Clone, Copy, Debug)]
+struct DanmakuLayout {
+    lane_h: f32,
+    /// 显示区域顶部（固定顶部弹幕的起始 y）。
+    top_base: f32,
+    /// 显示区域底部（固定底部弹幕贴靠的基准 y）。
+    bottom_base: f32,
+    top_lanes: usize,
+    bottom_lanes: usize,
+    scroll_lanes: usize,
+    /// 滚动弹幕第一条轨道的起始 y。
+    scroll_top: f32,
+}
+
+fn compute_layout(
+    frame: Rect,
+    base_scale: f32,
+    scale: f32,
+    settings: DanmakuSettings,
+) -> DanmakuLayout {
+    let lane_h = 33.0 * scale;
+    let area_h = (frame.height() * settings.area_ratio()).max(lane_h);
+    let top_pad = (48.0 * base_scale).min(area_h * 0.2);
+    let bottom_pad = 62.0_f32.min(area_h * 0.18);
+    let top_base = frame.top() + top_pad;
+    let bottom_base = (frame.top() + area_h - bottom_pad).max(top_base + 1.0);
+    let usable_h = (bottom_base - top_base).max(lane_h);
+    let max_lanes = ((usable_h / lane_h).floor() as usize).max(1);
+    let base_fixed = (max_lanes.saturating_sub(1) / 2).min(FIXED_LANES);
+    let density = settings.density_ratio();
+    let scale_lanes = |base: usize| -> usize {
+        if base == 0 {
+            0
+        } else {
+            ((base as f32 * density).ceil() as usize).clamp(1, base)
+        }
+    };
+    let top_lanes = scale_lanes(base_fixed);
+    let bottom_lanes = scale_lanes(base_fixed);
+    let base_scroll = (max_lanes.saturating_sub(base_fixed * 2)).clamp(1, MAX_SCROLL_LANES);
+    let scroll_lanes = scale_lanes(base_scroll);
+    let scroll_top = top_base + top_lanes as f32 * lane_h;
+    DanmakuLayout {
+        lane_h,
+        top_base,
+        bottom_base,
+        top_lanes,
+        bottom_lanes,
+        scroll_lanes,
+        scroll_top,
+    }
 }
 
 impl DanmakuPlan {
@@ -53,23 +110,19 @@ impl DanmakuPlan {
             && self.frame_w_bits == frame.width().to_bits()
             && self.frame_h_bits == frame.height().to_bits()
             && self.scale_bits == scale.to_bits()
+            && self.area == state.settings.area
+            && self.density == state.settings.density
             && self.show_scrolling == state.settings.show_scrolling
             && self.show_top == state.settings.show_top
             && self.show_bottom == state.settings.show_bottom
     }
 
-    fn build(
-        state: &DanmakuState,
-        frame: Rect,
-        scale: f32,
-        lane_h: f32,
-        scroll_lanes: usize,
-    ) -> Self {
+    fn build(state: &DanmakuState, frame: Rect, scale: f32, layout: DanmakuLayout) -> Self {
         let speed = ((frame.width() + 160.0) / SCROLL_BASE_SECONDS).max(120.0);
         let speed64 = f64::from(speed);
-        let mut scroll_free = vec![f64::NEG_INFINITY; scroll_lanes];
-        let mut top_free = [f64::NEG_INFINITY; FIXED_LANES];
-        let mut bottom_free = [f64::NEG_INFINITY; FIXED_LANES];
+        let mut scroll_free = vec![f64::NEG_INFINITY; layout.scroll_lanes];
+        let mut top_free = vec![f64::NEG_INFINITY; layout.top_lanes];
+        let mut bottom_free = vec![f64::NEG_INFINITY; layout.bottom_lanes];
         let mut plans = Vec::with_capacity(state.items.len());
         for item in &state.items {
             let planned = if !state.settings.allows(item) {
@@ -79,7 +132,7 @@ impl DanmakuPlan {
                 if text.is_empty() {
                     None
                 } else {
-                    let font_size = scaled_font(item.size, scale, lane_h);
+                    let font_size = scaled_font(item.size, scale, layout.lane_h);
                     let t0 = f64::from(item.time_ms) / 1000.0;
                     if item.is_top() {
                         top_free.iter().position(|free| *free <= t0).map(|lane| {
@@ -132,6 +185,8 @@ impl DanmakuPlan {
             frame_w_bits: frame.width().to_bits(),
             frame_h_bits: frame.height().to_bits(),
             scale_bits: scale.to_bits(),
+            area: state.settings.area,
+            density: state.settings.density,
             show_scrolling: state.settings.show_scrolling,
             show_top: state.settings.show_top,
             show_bottom: state.settings.show_bottom,
@@ -158,13 +213,7 @@ pub fn draw(painter: &Painter, frame: Rect, position: f64, state: &DanmakuState)
 
     let base_scale = (frame.height() / 720.0).clamp(0.7, 1.35);
     let scale = base_scale * state.settings.font_scale();
-    let lane_h = 33.0 * scale;
-    let top_base = frame.top() + 48.0 * base_scale;
-    let bottom_base = frame.bottom() - 62.0;
-    let scroll_top = top_base + FIXED_LANES as f32 * lane_h;
-    let scroll_bottom = bottom_base - FIXED_LANES as f32 * lane_h;
-    let scroll_lanes = (((scroll_bottom - scroll_top) / lane_h).floor() as isize)
-        .clamp(1, MAX_SCROLL_LANES as isize) as usize;
+    let layout = compute_layout(frame, base_scale, scale, state.settings);
 
     let speed = ((frame.width() + 160.0) / SCROLL_BASE_SECONDS).max(120.0);
     let window_secs = f64::from(frame.width() + 1600.0) / f64::from(speed) + 1.0;
@@ -186,13 +235,7 @@ pub fn draw(painter: &Painter, frame: Rect, position: f64, state: &DanmakuState)
         .as_ref()
         .is_some_and(|plan| plan.matches(state, frame, scale))
     {
-        *cache = Some(DanmakuPlan::build(
-            state,
-            frame,
-            scale,
-            lane_h,
-            scroll_lanes,
-        ));
+        *cache = Some(DanmakuPlan::build(state, frame, scale, layout));
     }
     let Some(plan) = cache.as_mut() else {
         return;
@@ -204,7 +247,14 @@ pub fn draw(painter: &Painter, frame: Rect, position: f64, state: &DanmakuState)
     let opacity = state.settings.opacity_f32();
     let text_alpha = (255.0 * opacity).round().clamp(0.0, 255.0) as u8;
     let shadow_alpha = (190.0 * opacity).round().clamp(0.0, 255.0) as u8;
-    let clip = painter.with_clip_rect(frame.shrink(1.0));
+    // 弹幕只在显示区域内绘制，超出区域的文字直接裁掉。
+    let area_bottom = (frame.top() + frame.height() * state.settings.area_ratio())
+        .min(frame.bottom() - 1.0)
+        .max(frame.top() + 1.0);
+    let clip = painter.with_clip_rect(Rect::from_min_max(
+        Pos2::new(frame.left() + 1.0, frame.top() + 1.0),
+        Pos2::new(frame.right() - 1.0, area_bottom),
+    ));
 
     for idx in lo..hi {
         let item = &state.items[idx];
@@ -238,7 +288,7 @@ pub fn draw(painter: &Painter, frame: Rect, position: f64, state: &DanmakuState)
             galley
         };
         if item.is_top() {
-            let y = top_base + planned.lane as f32 * lane_h;
+            let y = layout.top_base + planned.lane as f32 * layout.lane_h;
             draw_centered(
                 &clip,
                 frame,
@@ -251,7 +301,7 @@ pub fn draw(painter: &Painter, frame: Rect, position: f64, state: &DanmakuState)
             continue;
         }
         if item.is_bottom() {
-            let y = bottom_base - (planned.lane + 1) as f32 * lane_h;
+            let y = layout.bottom_base - (planned.lane + 1) as f32 * layout.lane_h;
             draw_centered(
                 &clip,
                 frame,
@@ -269,7 +319,9 @@ pub fn draw(painter: &Painter, frame: Rect, position: f64, state: &DanmakuState)
         } else {
             frame.right() - elapsed as f32 * speed
         };
-        let y = scroll_top + planned.lane as f32 * lane_h + (lane_h - planned.font_size) * 0.12;
+        let y = layout.scroll_top
+            + planned.lane as f32 * layout.lane_h
+            + (layout.lane_h - planned.font_size) * 0.12;
         draw_comment(
             &clip,
             Pos2::new(x, y),
@@ -282,7 +334,8 @@ pub fn draw(painter: &Painter, frame: Rect, position: f64, state: &DanmakuState)
 }
 
 fn display_text(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let normalized = normalize_display_text(raw.trim());
+    let trimmed = normalized.as_str();
     let mut chars = trimmed.chars();
     let head: String = chars.by_ref().take(MAX_DISPLAY_CHARS).collect();
     if chars.next().is_some() {

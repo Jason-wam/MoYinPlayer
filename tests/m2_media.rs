@@ -163,17 +163,36 @@ fn embedded_engine_plays_pauses_seeks_rates_and_switches_audio() {
         after_seek.position
     );
 
-    // 恢复播放 + 2x 倍速：1 秒墙上时间内进度增量应明显大于 1x
+    // 恢复播放 + 2x 倍速：保持当前位置原地换挡，不回零、不重置画面，进度按倍速推进
     engine.set_playing(true);
+    let before_rate = engine.snapshot().position;
+    let seq_before_rate = engine.snapshot().frame.as_ref().map(|f| f.seq).unwrap_or(0);
     engine.set_rate(2.0);
+    std::thread::sleep(Duration::from_millis(120));
     let t0 = engine.snapshot().position;
-    std::thread::sleep(Duration::from_millis(900));
+    assert!(
+        t0 >= before_rate - 0.15,
+        "切换倍速不应回到片头：{before_rate} → {t0}"
+    );
+    std::thread::sleep(Duration::from_millis(780));
     let t1 = engine.snapshot().position;
     assert!(
         t1 - t0 > 0.9,
         "2x 倍速 0.9s 后进度应前进 > 0.9s：{t0} → {t1}"
     );
+    let seq_after_rate = engine.snapshot().frame.as_ref().map(|f| f.seq).unwrap_or(0);
+    assert!(
+        seq_after_rate > seq_before_rate,
+        "切换倍速后画面应继续推进，而非停住或重载"
+    );
+    let before_back = engine.snapshot().position;
     engine.set_rate(1.0);
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        engine.snapshot().position >= before_back - 0.1,
+        "从 2x 切回 1x 也不应回到片头：{before_back} → {}",
+        engine.snapshot().position
+    );
 
     // 切第二条音轨：仍保持播放且位置不回零
     engine.set_audio(1);

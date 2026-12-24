@@ -26,6 +26,8 @@ pub struct MediaSource {
     pub headers: Vec<(String, String)>,
     /// 自定义 User-Agent；为空时沿用播放器默认 UA。
     pub user_agent: Option<String>,
+    /// CENC / AES-CTR 内容密钥（十六进制）；仅红果短剧等受保护流使用。
+    pub decryption_key: Option<String>,
 }
 
 impl MediaSource {
@@ -34,6 +36,7 @@ impl MediaSource {
             location: MediaLocation::Local(path.into()),
             headers: Vec::new(),
             user_agent: None,
+            decryption_key: None,
         }
     }
 
@@ -42,6 +45,7 @@ impl MediaSource {
             location: MediaLocation::Remote(url.into()),
             headers: Vec::new(),
             user_agent: None,
+            decryption_key: None,
         }
     }
 
@@ -61,6 +65,14 @@ impl MediaSource {
 
     pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = Some(user_agent.into());
+        self
+    }
+
+    pub fn with_decryption_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        if !key.trim().is_empty() {
+            self.decryption_key = Some(key.trim().to_owned());
+        }
         self
     }
 

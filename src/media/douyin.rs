@@ -15,6 +15,7 @@ use serde_json::Value;
 use super::douyin_sign::{secsdk_sign, sign_abogus};
 use super::source::MediaSource;
 use crate::model::danmaku::DanmakuItem;
+use crate::model::text::normalize_display_text;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
 pub const API_BASE: &str = "https://www.douyin.com";
@@ -35,6 +36,96 @@ pub const POSTER_LIMIT: usize = 24;
 const MIX_PAGE_SIZE: u32 = 20;
 const MIX_MAX_PAGES: usize = 10;
 const POSTER_WORKERS: usize = 4;
+
+/// 抖音精选（中长视频）分类标签；`tag_id` 为网页精选模块接口参数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DouyinJingxuanCategory {
+    pub tag_id: &'static str,
+    pub label: &'static str,
+}
+
+pub const JINGXUAN_CATEGORIES: [DouyinJingxuanCategory; 18] = [
+    DouyinJingxuanCategory {
+        tag_id: "0",
+        label: "全部",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "100000",
+        label: "公开课",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300213",
+        label: "知识",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300207",
+        label: "体育",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300215",
+        label: "影视",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300209",
+        label: "音乐",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300205",
+        label: "游戏",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300206",
+        label: "二次元",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300204",
+        label: "美食",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300214",
+        label: "小剧场",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300216",
+        label: "生活vlog",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300217",
+        label: "亲子",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300218",
+        label: "汽车",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300219",
+        label: "三农",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300220",
+        label: "动物",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300221",
+        label: "旅行",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300222",
+        label: "美妆穿搭",
+    },
+    DouyinJingxuanCategory {
+        tag_id: "300201",
+        label: "娱乐",
+    },
+];
+
+pub fn jingxuan_category_label(tag_id: &str) -> &'static str {
+    JINGXUAN_CATEGORIES
+        .iter()
+        .find(|category| category.tag_id == tag_id)
+        .map(|category| category.label)
+        .unwrap_or("全部")
+}
 
 const AUTH_CODES: [i64; 5] = [8, 408, 2483, 10010, 10011];
 
@@ -131,6 +222,10 @@ pub enum DouyinSource {
     Mix {
         name: String,
     },
+    /// 抖音精选（中长视频）分类；category 为分类名称。
+    Jingxuan {
+        category: String,
+    },
 }
 
 /// 拉取到的抖音视频（尚未转换为界面 `Film`）。
@@ -211,6 +306,7 @@ pub enum DouyinFeedRequest {
     Search { keyword: String, offset: u32 },
     History { max_cursor: u64 },
     Collection { cursor: u64 },
+    Jingxuan { tag_id: String, page: u32 },
 }
 
 pub struct DouyinClient {
@@ -373,7 +469,8 @@ impl DouyinClient {
             .set("Sec-Fetch-Mode", "cors")
             .set("Sec-Fetch-Site", "same-origin")
             .set("User-Agent", STREAM_USER_AGENT)
-            .set("Referer", referer);
+            .set("Referer", referer)
+            .set("x-tt-argus", "1");
         if let Some(cookie) = cookie_opt {
             request = request.set("Cookie", cookie);
         }
@@ -434,6 +531,7 @@ impl DouyinClient {
             .set("Origin", "https://www.douyin.com")
             .set("User-Agent", STREAM_USER_AGENT)
             .set("Referer", referer)
+            .set("x-tt-argus", "1")
             .set("Cookie", &cookie_full);
         if let Some(signature) = secsdk {
             request = request.set("x-secsdk-web-signature", &signature);
@@ -809,6 +907,77 @@ impl DouyinClient {
         })
     }
 
+    /// 抖音精选（中长视频）模块流：`POST /aweme/v2/web/module/feed/`。
+    ///
+    /// `tag_id` 对应 [`JINGXUAN_CATEGORIES`]；`page` 从 1 开始，每页最多 20 条。
+    /// 未登录也可浏览（仅带 ttwid 握手）。
+    pub fn fetch_jingxuan(
+        &self,
+        cookie: Option<&str>,
+        tag_id: &str,
+        page: u32,
+    ) -> Result<DouyinBrowsePage, DouyinError> {
+        let page = page.max(1);
+        let refresh = page.to_string();
+        let pull = if page <= 1 { "0" } else { "2" };
+        let tag = if tag_id.trim().is_empty() {
+            "0"
+        } else {
+            tag_id.trim()
+        };
+        let cookie = cookie.unwrap_or("").trim();
+        let value = self.signed_post(
+            "/aweme/v2/web/module/feed/",
+            &[
+                ("module_id", "3003101"),
+                ("count", "20"),
+                ("filterGids", ""),
+                ("presented_ids", ""),
+                ("refresh_index", refresh.as_str()),
+                ("refer_id", ""),
+                ("refer_type", "10"),
+                ("pull_type", pull),
+                (
+                    "awemePcRecRawData",
+                    "{\"is_xigua_user\":0,\"danmaku_switch_status\":0,\"is_client\":false}",
+                ),
+                ("Seo-Flag", "0"),
+                ("install_time", "1700000000"),
+                ("tag_id", tag),
+                ("use_lite_type", "2"),
+                ("pre_log_id", ""),
+                ("pre_item_ids", ""),
+                ("pre_room_ids", ""),
+                ("pre_item_from", "sati"),
+                ("xigua_user", "0"),
+            ],
+            &[],
+            cookie,
+            "https://www.douyin.com/jingxuan",
+        )?;
+        let code = status_code(&value);
+        if code != 0 {
+            return Err(api_error(&value, code));
+        }
+        let source = DouyinSource::Jingxuan {
+            category: jingxuan_category_label(tag).to_owned(),
+        };
+        let videos = parse_aweme_list(&value, &source);
+        let has_more = value_bool(&value, "has_more") || videos.len() >= 20;
+        let next = if has_more && !videos.is_empty() {
+            Some((page + 1).to_string())
+        } else {
+            None
+        };
+        Ok(DouyinBrowsePage {
+            has_more: next.is_some(),
+            videos,
+            next_cursor: next,
+            posters: Vec::new(),
+            poster_failures: 0,
+        })
+    }
+
     /// 拉取一页浏览结果并下载封面（最多 [`POSTER_LIMIT`] 张）。
     pub fn fetch_browse_page(
         &self,
@@ -824,6 +993,9 @@ impl DouyinClient {
             }
             DouyinFeedRequest::History { max_cursor } => self.fetch_history(cookie, *max_cursor)?,
             DouyinFeedRequest::Collection { cursor } => self.fetch_collection(cookie, *cursor)?,
+            DouyinFeedRequest::Jingxuan { tag_id, page } => {
+                self.fetch_jingxuan(cookie, tag_id, *page)?
+            }
         };
         let jobs: Vec<(String, String)> = page
             .videos
@@ -1384,7 +1556,7 @@ fn parse_aweme(item: &Value, source: &DouyinSource) -> Option<RemoteDouyinVideo>
     }
     let title = str_field(item, "desc")
         .filter(|text| !text.is_empty())
-        .map(|text| text.replace(['\n', '\r'], " "))
+        .map(|text| normalize_display_text(&text.replace(['\n', '\r'], " ")))
         .unwrap_or_else(|| format!("抖音视频 {aweme_id}"));
     let cover_url = first_url(video.and_then(|v| v.get("cover")))
         .or_else(|| first_url(video.and_then(|v| v.get("origin_cover"))))

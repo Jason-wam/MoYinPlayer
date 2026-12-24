@@ -1443,13 +1443,7 @@ fn jellyfin_library_ui_labels_and_status_reflect_connected_source() {
     assert!(has_text(&texts, "星港纪事"));
     assert!(has_text(&texts, "JELLYFIN 片库 · NO. 01"));
     assert!(has_text(&texts, "Jellyfin 片库"));
-    assert!(has_text(&texts, "Jellyfin 直连 · 已同步"));
-    assert!(has_text(&texts, "远程来源"));
-    assert!(has_text(&texts, "网络播放"));
-    assert!(has_text(&texts, "内嵌 FFmpeg 直连"));
-    assert!(has_text(&texts, "需保持网络连接"));
     assert!(!has_text(&texts, "内置插件 · 演示"));
-    assert!(!has_text(&texts, "本机播放"));
 
     // 片库 Overlay 计数：真实片库数量（而非演示 24 部）
     h.state.apply(
@@ -1494,9 +1488,6 @@ fn jellyfin_library_ui_labels_and_status_reflect_connected_source() {
     h.state.switch_source(SourceId::Local);
     assert_eq!(film::library().len(), 8);
     assert!(!film::using_real_library());
-    let texts = h.frame();
-    assert!(has_text(&texts, "本机播放"));
-    assert!(!has_text(&texts, "Jellyfin 直连 · 已同步"));
     h.state.switch_source(SourceId::Jellyfin);
     assert!(film::using_real_library());
     assert_eq!(film::library()[0].cn, "星港纪事");

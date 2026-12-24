@@ -495,11 +495,8 @@ fn stream_probe_installs_remote_library_and_ui_uses_stream_copy() {
     let texts = render(&mut state, 1.1);
     let has = |needle: &str| texts.iter().any(|t| t == needle);
     assert!(has("网络串流"), "顶栏徽章 / 入口缺失: {texts:?}");
-    assert!(has("在线媒体"));
     assert!(has("demo"));
     assert!(has("网络串流 · NO. 01"));
-    assert!(has("网络播放"));
-    assert!(has("内嵌 FFmpeg 直连"));
     assert!(has("来源地址"));
     assert!(texts
         .iter()

@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 pub const DANMAKU_OPACITY_MIN: u8 = 20;
+/// 显示区域与密度按 10% 为一档，范围 10%–100%。
+pub const DANMAKU_LAYOUT_MIN: u8 = 10;
+pub const DANMAKU_LAYOUT_STEP: u8 = 10;
 pub const DANMAKU_FONT_LABELS: [&str; 3] = ["小", "标准", "大"];
 pub const DANMAKU_FONT_SCALES: [f32; 3] = [0.85, 1.0, 1.25];
 
@@ -82,6 +85,10 @@ pub struct DanmakuSettings {
     pub opacity: u8,
     /// 字号档位索引，对应 [`DANMAKU_FONT_LABELS`] / [`DANMAKU_FONT_SCALES`]。
     pub font_size: u8,
+    /// 弹幕显示区域：仅占用画面顶部高度的百分比（10–100，按 10 步进）。
+    pub area: u8,
+    /// 弹幕密度：同屏弹幕轨道与数量的百分比（10–100，按 10 步进）。
+    pub density: u8,
     pub show_scrolling: bool,
     pub show_top: bool,
     pub show_bottom: bool,
@@ -92,6 +99,8 @@ impl Default for DanmakuSettings {
         Self {
             opacity: 90,
             font_size: 1,
+            area: 100,
+            density: 100,
             show_scrolling: true,
             show_top: true,
             show_bottom: true,
@@ -104,7 +113,17 @@ impl DanmakuSettings {
     pub fn normalized(mut self) -> Self {
         self.opacity = self.opacity.clamp(DANMAKU_OPACITY_MIN, 100);
         self.font_size = self.font_size.min((DANMAKU_FONT_SCALES.len() - 1) as u8);
+        self.area = snap_layout_percent(self.area);
+        self.density = snap_layout_percent(self.density);
         self
+    }
+
+    pub fn area_ratio(self) -> f32 {
+        f32::from(snap_layout_percent(self.area)) / 100.0
+    }
+
+    pub fn density_ratio(self) -> f32 {
+        f32::from(snap_layout_percent(self.density)) / 100.0
     }
 
     pub fn opacity_f32(self) -> f32 {
@@ -147,6 +166,14 @@ impl DanmakuSettings {
             false
         }
     }
+}
+
+/// 把显示区域 / 密度夹取到 10–100 并吸附到 10% 档位。
+pub fn snap_layout_percent(value: u8) -> u8 {
+    let clamped = value.clamp(DANMAKU_LAYOUT_MIN, 100);
+    let step = DANMAKU_LAYOUT_STEP.max(1);
+    let stepped = ((clamped + step / 2) / step) * step;
+    stepped.clamp(DANMAKU_LAYOUT_MIN, 100)
 }
 
 /// 当前影片的弹幕加载与显示状态（数据不落盘，偏好持久化在 `AppConfig`）。

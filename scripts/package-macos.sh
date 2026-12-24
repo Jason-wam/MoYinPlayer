@@ -1,7 +1,10 @@
 #!/bin/bash
 # 墨映 MOYIN · macOS 打包脚本
-# 把 cargo 的 release 可执行文件与内嵌 FFmpeg（含传递依赖）动态库打进 墨映.app，
-# 修正 install name 为 @executable_path/../Frameworks/... 并做 ad-hoc 签名，最后压缩为 zip。
+# 把 cargo 的 release 可执行文件与 libmpv 运行时（含 FFmpeg 等传递依赖）打进 墨映.app，
+# 修正 install name / rpath 为应用内 Frameworks 相对路径并做 ad-hoc 签名，最后压缩为 zip。
+#
+# libmpv 运行时来源：优先 MOYIN_LIBMPV_FRAMEWORKS 环境变量，其次本机 IINA.app 的
+# Contents/Frameworks，再次 Homebrew 的 libmpv 目录。
 #
 # 用法：scripts/package-macos.sh [版本号]
 # 产物：dist/墨映.app、dist/MoYinPlayer-<版本号>-macos-<架构>.zip
@@ -39,6 +42,15 @@ mkdir -p "$MACOS_DIR" "$FRAMEWORKS" "$RESOURCES"
 cp "$BIN" "$MACOS_DIR/$BIN_NAME"
 chmod 755 "$MACOS_DIR/$BIN_NAME"
 
+# 红果短剧匿名辅助程序：随应用放在 MacOS 同目录（运行时按可执行文件同目录查找）。
+if [ -f "$ROOT/assets/ohg" ]; then
+  cp "$ROOT/assets/ohg" "$MACOS_DIR/ohg"
+  chmod 755 "$MACOS_DIR/ohg"
+  if [ -f "$ROOT/assets/ohg-LICENSE" ]; then
+    cp "$ROOT/assets/ohg-LICENSE" "$RESOURCES/ohg-LICENSE"
+  fi
+fi
+
 if [ -f "$ROOT/assets/AppIcon.icns" ]; then
   cp "$ROOT/assets/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 fi
@@ -64,7 +76,51 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> [3/6] 递归收集非系统动态库 -> Contents/Frameworks"
+echo "==> [3/6] 复制 libmpv 运行时 -> Contents/Frameworks"
+
+LIBMPV_FRAMEWORKS="${MOYIN_LIBMPV_FRAMEWORKS:-}"
+if [ -z "$LIBMPV_FRAMEWORKS" ]; then
+  for candidate in \
+    "/Applications/IINA.app/Contents/Frameworks" \
+    "/Applications/Jellyfin Desktop.app/Contents/Frameworks" \
+    "/opt/homebrew/opt/mpv/lib" \
+    "/opt/homebrew/lib" \
+    "/usr/local/lib"; do
+    if [ -f "$candidate/libmpv.2.dylib" ] || [ -f "$candidate/libmpv.dylib" ]; then
+      LIBMPV_FRAMEWORKS="$candidate"
+      break
+    fi
+  done
+fi
+if [ -z "$LIBMPV_FRAMEWORKS" ] || [ ! -d "$LIBMPV_FRAMEWORKS" ]; then
+  echo "找不到 libmpv 运行时目录（可设置 MOYIN_LIBMPV_FRAMEWORKS 指向含 libmpv.2.dylib 的目录）" >&2
+  exit 1
+fi
+echo "    使用 libmpv 运行时：$LIBMPV_FRAMEWORKS"
+
+copied_dylibs=0
+for src in "$LIBMPV_FRAMEWORKS"/*.dylib; do
+  [ -f "$src" ] || continue
+  base="$(basename "$src")"
+  cp "$src" "$FRAMEWORKS/$base"
+  chmod u+w "$FRAMEWORKS/$base"
+  archs="$(lipo -archs "$FRAMEWORKS/$base" 2>/dev/null || true)"
+  if echo "$archs" | grep -qw "$ARCH" && [ "$(echo "$archs" | wc -w | tr -d ' ')" -gt 1 ]; then
+    lipo -thin "$ARCH" "$FRAMEWORKS/$base" -output "$FRAMEWORKS/$base.thin"
+    mv "$FRAMEWORKS/$base.thin" "$FRAMEWORKS/$base"
+  fi
+  copied_dylibs=$((copied_dylibs + 1))
+done
+if [ ! -f "$FRAMEWORKS/libmpv.2.dylib" ] && [ ! -f "$FRAMEWORKS/libmpv.dylib" ]; then
+  echo "错误：$LIBMPV_FRAMEWORKS 中缺少 libmpv.2.dylib / libmpv.dylib" >&2
+  exit 1
+fi
+echo "    已复制 $copied_dylibs 个动态库"
+if [ -f "$LIBMPV_FRAMEWORKS/../Resources/Credits.rtf" ]; then
+  cp "$LIBMPV_FRAMEWORKS/../Resources/Credits.rtf" "$RESOURCES/ThirdPartyCredits.rtf"
+fi
+
+echo "    补充可执行文件的其它非系统动态库依赖"
 is_system_lib() {
   case "$1" in
     /System/*|/usr/lib/*|@rpath/*|@executable_path/*|@loader_path/*) return 0 ;;
@@ -123,15 +179,21 @@ done < "$WORK_TMP/queue"
 echo "    收集到 $(wc -l < "$WORK_TMP/seen" | tr -d ' ') 个动态库："
 for f in "$FRAMEWORKS"/*.dylib; do echo "      - $(basename "$f")"; done
 
-echo "==> [4/6] 修正 install name 与依赖路径"
+echo "==> [4/6] 修正 install name 与 rpath"
 rewrite_binary "$MACOS_DIR/$BIN_NAME"
+# 让 dlopen 的 libmpv 及其 @rpath 依赖都解析到应用内的 Frameworks
+install_name_tool -add_rpath "$FRAMEWORK_RPATH" "$MACOS_DIR/$BIN_NAME" 2>/dev/null || true
 
 for f in "$FRAMEWORKS"/*.dylib; do
   base="$(basename "$f")"
   install_name_tool -id "$FRAMEWORK_RPATH/$base" "$f" 2>/dev/null || true
+  install_name_tool -add_rpath "@loader_path" "$f" 2>/dev/null || true
   # 自身依赖里可能同时出现 /opt/homebrew/... 与 /opt/homebrew/Cellar/...，全部改写
   while IFS= read -r dep; do
     [ -z "$dep" ] && continue
+    case "$dep" in
+      @rpath/*|@loader_path/*) continue ;;
+    esac
     if is_system_lib "$dep"; then continue; fi
     depbase="$(basename "$dep")"
     install_name_tool -change "$dep" "$FRAMEWORK_RPATH/$depbase" "$f" 2>/dev/null || true
@@ -143,6 +205,24 @@ bad_refs=0
 for target in "$MACOS_DIR/$BIN_NAME" "$FRAMEWORKS"/*.dylib; do
   while IFS= read -r dep; do
     [ -z "$dep" ] && continue
+    case "$dep" in
+      @rpath/*)
+        depbase="$(basename "$dep")"
+        if [ ! -f "$FRAMEWORKS/$depbase" ]; then
+          echo "错误：$target 依赖的 $dep 不在 Frameworks 中" >&2
+          bad_refs=1
+        fi
+        continue
+        ;;
+      @loader_path/*)
+        depbase="$(basename "$dep")"
+        if [ ! -f "$FRAMEWORKS/$depbase" ]; then
+          echo "错误：$target 依赖的 $dep 不在 Frameworks 中" >&2
+          bad_refs=1
+        fi
+        continue
+        ;;
+    esac
     if ! is_system_lib "$dep"; then
       echo "错误：$target 仍引用外部动态库 $dep" >&2
       bad_refs=1
@@ -158,6 +238,9 @@ for f in "$FRAMEWORKS"/*.dylib; do
   codesign --force --sign - --timestamp=none "$f" >/dev/null
 done
 codesign --force --sign - --timestamp=none "$MACOS_DIR/$BIN_NAME" >/dev/null
+if [ -f "$MACOS_DIR/ohg" ]; then
+  codesign --force --sign - --timestamp=none "$MACOS_DIR/ohg" >/dev/null
+fi
 codesign --force --sign - --timestamp=none "$APP" >/dev/null
 codesign --verify --verbose=2 "$APP" 2>&1 | sed 's/^/    /'
 

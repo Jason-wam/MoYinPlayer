@@ -27,7 +27,7 @@ pub fn connect_share(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (config_dir, &share, password);
-        Err("当前平台暂不支持自动挂载 SMB，请先手动挂载共享后使用「导入文件夹」".to_owned())
+        Err("当前平台暂不支持自动挂载 SMB，请先手动挂载共享后在「片库来源管理 → 本地插件 → 设置目录」中添加目录".to_owned())
     }
 }
 

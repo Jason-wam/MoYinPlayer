@@ -429,6 +429,58 @@ fn collection_bar_renders_on_wide_layout_and_hides_on_narrow() {
 }
 
 #[test]
+fn media_item_titles_use_compact_two_line_layout() {
+    let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let _guard = reset_world();
+    let mut state = PlaybackState::default();
+    let long = "这是一个非常非常长的合集视频标题用来验证自动换行和两行省略效果";
+    let mut first = film::library()[0];
+    first.cn = long;
+    let mut second = film::library()[1];
+    second.cn = "短标题";
+    let films = vec![first, second];
+    film::install_library(films.clone());
+    state.install_browse_queue(SourceId::Local, &films, None);
+    state.current = state.queue_indices()[0];
+    state.collection = Some(bilibili_model::BiliCollectionView {
+        source: SourceId::Bilibili,
+        title: "长标题合集".to_owned(),
+        films,
+    });
+
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let assets = Assets::load(&ctx);
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+        time: Some(1.0),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| ui::show(ui, &assets, &mut state));
+    out.textures_delta.clear();
+
+    let mut wrapped = 0;
+    for clipped in &out.shapes {
+        let Shape::Text(text) = &clipped.shape else {
+            continue;
+        };
+        if text.galley.text() != long {
+            continue;
+        }
+        let size = text.galley.job.sections[0].format.font_id.size;
+        if (size - 12.0).abs() < 0.01 {
+            assert_eq!(text.galley.rows.len(), 2, "合集 / 队列标题应占两行");
+            assert!(text.galley.elided, "超出两行的标题应显示省略号");
+            wrapped += 1;
+        }
+    }
+    assert!(
+        wrapped >= 2,
+        "放映队列与合集卡片都应使用 12px 双行标题，实际 {wrapped} 处"
+    );
+}
+
+#[test]
 fn douyin_collection_state_and_play_item_switch_queue() {
     let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _guard = reset_world();
@@ -572,6 +624,12 @@ fn douyin_resolve_play_parses_mix_collection_with_pagination() {
     assert!(requests
         .iter()
         .any(|req| req.starts_with("GET /aweme/v1/web/aweme/detail/")));
+    assert!(
+        requests
+            .iter()
+            .any(|req| req.to_ascii_lowercase().contains("x-tt-argus: 1")),
+        "抖音 v1 接口必须携带 Argus 校验头，否则会被网关 403 拦截"
+    );
     assert!(requests.iter().any(|req| {
         req.starts_with("GET /aweme/v1/web/mix/aweme/") && req.contains("mix_id=mix-9")
     }));
@@ -734,4 +792,79 @@ fn douyin_recommend_aggregates_small_pages_and_advances_cursor() {
     assert!(requests
         .iter()
         .all(|req| req.starts_with("GET /aweme/v1/web/tab/feed/")));
+}
+
+#[test]
+fn jingxuan_collection_bar_tracks_mix_and_switches_queue() {
+    let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let _guard = reset_world();
+    if !plugin::is_enabled(SourceId::DouyinJingxuan) {
+        plugin::toggle(SourceId::DouyinJingxuan);
+    }
+    assert!(plugin::set_active(SourceId::DouyinJingxuan));
+    let mut first = douyin_video("7401", "精选合集第一集");
+    first.source = DouyinSource::Mix {
+        name: "精选短片合集".to_owned(),
+    };
+    let mut second = douyin_video("7402", "精选合集第二集");
+    second.source = DouyinSource::Mix {
+        name: "精选短片合集".to_owned(),
+    };
+    douyin_model::store_collection("7401", "精选短片合集", &[first, second]);
+    let collection = douyin_model::collection_for_aweme_id("7401").expect("应缓存精选合集");
+    assert_eq!(collection.source, SourceId::DouyinJingxuan);
+    assert_eq!(collection.films.len(), 2);
+    assert!(collection.films[0]
+        .sub
+        .starts_with("抖音精选 · 合集「精选短片合集」 · "));
+    let target_id = collection.films[1].id.to_owned();
+
+    let mut state = PlaybackState {
+        collection: Some(collection),
+        ..Default::default()
+    };
+    state.apply(PlaybackAction::PlayCollectionFilm(target_id.clone()), 1.0);
+    assert_eq!(state.film().id, target_id);
+    assert!(state.queue_ids.as_ref().is_some_and(|ids| ids.len() == 2));
+    assert_eq!(film::active_source(), SourceId::DouyinJingxuan);
+
+    let wide = render_texts(&mut state, Vec2::new(1440.0, 900.0), 2.0);
+    assert!(wide.iter().any(|text| text == "合集 · 精选短片合集 · 2 集"));
+    assert!(wide.iter().any(|text| text.contains("精选合集第一集")));
+    assert!(wide.iter().any(|text| text.contains("精选合集第二集")));
+}
+
+#[test]
+fn collection_bar_auto_scrolls_active_item_into_view() {
+    let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let _guard = reset_world();
+    let base = film::library()[0];
+    let films: Vec<_> = (0..12)
+        .map(|index| {
+            let mut item = base;
+            item.cn = Box::leak(format!("合集第{}集", index + 1).into_boxed_str());
+            item.id = Box::leak(format!("auto-scroll-{index}").into_boxed_str());
+            item
+        })
+        .collect();
+    film::install_library(films.clone());
+    let mut state = PlaybackState::default();
+    state.install_browse_queue(SourceId::Local, &films, None);
+    state.current = 8;
+    state.collection_scroll = 0.0;
+    state.collection = Some(moban_player::model::bilibili::BiliCollectionView {
+        source: SourceId::Bilibili,
+        title: "长合集".to_owned(),
+        films,
+    });
+
+    let texts = render_texts(&mut state, Vec2::new(1440.0, 900.0), 1.0);
+    assert!(
+        texts.iter().any(|text| text.contains("合集第9集")),
+        "当前播放项应自动滚入可视区域: {texts:?}"
+    );
+    assert!(
+        state.collection_scroll > 0.0,
+        "合集栏应同步记录自动滚动后的偏移"
+    );
 }

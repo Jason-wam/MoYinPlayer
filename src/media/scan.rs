@@ -162,7 +162,18 @@ pub fn scan_folders(
             *guard = Some(meta);
         }
         let root_info = match root_info_name {
-            Some(name) => Some((name.to_owned(), format!("{} 个共享", roots.len()))),
+            Some(name) => Some((
+                name.to_owned(),
+                format!(
+                    "{} 个{}",
+                    roots.len(),
+                    if name == "本地片库" {
+                        "文件夹"
+                    } else {
+                        "共享"
+                    }
+                ),
+            )),
             None => roots.first().map(|root| {
                 let folder_name = root
                     .path

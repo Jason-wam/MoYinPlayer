@@ -2,12 +2,14 @@
 
 use super::bilibili;
 use super::douyin as douyin_model;
+use super::hongguo as hongguo_model;
 use super::film::{self, Film};
 use super::jellyfin::{self, LibraryNode, LibraryNodeKind};
 use super::plugin;
 use super::smb;
 use crate::media::bilibili::{BiliBrowsePage, BiliFeedRequest, BiliHistoryCursor, CATEGORIES};
-use crate::media::douyin::{DouyinBrowsePage, DouyinFeedRequest};
+use crate::media::douyin::{DouyinBrowsePage, DouyinFeedRequest, JINGXUAN_CATEGORIES};
+use crate::media::hongguo::{HongguoBrowsePage, HongguoFeedRequest, HONGGUO_CHANNELS};
 
 /// 参考稿题头里的 mock 片库总量（`N / 24 · 本机片库`）。
 pub const LIBRARY_TOTAL: usize = 24;
@@ -516,12 +518,33 @@ impl DouyinBrowse {
         if !query.trim().is_empty() {
             return self.search.items.iter().map(|item| *item.film).collect();
         }
-        let section = match self.tab {
-            DouyinTab::Home => &self.home,
-            DouyinTab::History => &self.history,
-            DouyinTab::Collection => &self.collection,
+        let section = if self.jingxuan_mode {
+            &self.jingxuan
+        } else {
+            match self.tab {
+                DouyinTab::Home => &self.home,
+                DouyinTab::History => &self.history,
+                DouyinTab::Collection => &self.collection,
+            }
         };
         section.items.iter().map(|item| *item.film).collect()
+    }
+
+    /// 抖音精选当前选中的分类（越界回退「全部」）。
+    pub fn jingxuan_category(&self) -> &'static crate::media::douyin::DouyinJingxuanCategory {
+        JINGXUAN_CATEGORIES
+            .get(self.jingxuan_category_index)
+            .unwrap_or(&JINGXUAN_CATEGORIES[0])
+    }
+
+    /// 切换抖音精选分类并清空该分类的旧列表。
+    pub fn set_jingxuan_category(&mut self, index: usize) {
+        let index = index.min(JINGXUAN_CATEGORIES.len() - 1);
+        if self.jingxuan_category_index != index {
+            self.jingxuan_category_index = index;
+            self.jingxuan = DouyinListState::default();
+            self.load_more_requested = false;
+        }
     }
 }
 
@@ -757,6 +780,9 @@ pub struct DouyinBrowse {
     pub search_keyword: String,
     pub history: DouyinListState,
     pub collection: DouyinListState,
+    pub jingxuan: DouyinListState,
+    pub jingxuan_category_index: usize,
+    pub jingxuan_mode: bool,
     pub load_more_requested: bool,
 }
 
@@ -769,6 +795,9 @@ impl Default for DouyinBrowse {
             search_keyword: String::new(),
             history: DouyinListState::default(),
             collection: DouyinListState::default(),
+            jingxuan: DouyinListState::default(),
+            jingxuan_category_index: 0,
+            jingxuan_mode: false,
             load_more_requested: false,
         }
     }
@@ -776,11 +805,17 @@ impl Default for DouyinBrowse {
 
 impl DouyinBrowse {
     pub fn reset_for_open(&mut self, category: LibraryCategory) {
+        self.jingxuan_mode = plugin::active() == plugin::SourceId::DouyinJingxuan;
         self.tab = match category {
             LibraryCategory::Watch => DouyinTab::Collection,
             LibraryCategory::History => DouyinTab::History,
             LibraryCategory::Now | LibraryCategory::All => DouyinTab::Home,
         };
+        if self.jingxuan_mode {
+            self.tab = DouyinTab::Home;
+            self.jingxuan = DouyinListState::default();
+            self.jingxuan_category_index = 0;
+        }
         if category == LibraryCategory::History {
             self.history = DouyinListState::default();
         }
@@ -796,6 +831,7 @@ impl DouyinBrowse {
             &mut self.search,
             &mut self.history,
             &mut self.collection,
+            &mut self.jingxuan,
         ] {
             section.loading = false;
             section.loading_more = false;
@@ -812,7 +848,11 @@ impl DouyinBrowse {
     }
 
     pub fn retry(&mut self) {
-        if let Some(section) = self.active_section_mut() {
+        if self.jingxuan_mode {
+            self.jingxuan.error = None;
+            self.jingxuan.loading = false;
+            self.jingxuan.loading_more = false;
+        } else if let Some(section) = self.active_section_mut() {
             section.error = None;
             section.loading = false;
             section.loading_more = false;
@@ -839,6 +879,9 @@ impl DouyinBrowse {
     pub fn is_loading(&self, query: &str) -> bool {
         if !query.trim().is_empty() {
             return self.search.loading || self.search.loading_more;
+        }
+        if self.jingxuan_mode {
+            return self.jingxuan.loading || self.jingxuan.loading_more;
         }
         self.active_section()
             .is_some_and(|section| section.loading || section.loading_more)
@@ -870,6 +913,27 @@ impl DouyinBrowse {
                         keyword: q.to_owned(),
                         offset,
                     },
+                );
+            }
+            return None;
+        }
+        if self.jingxuan_mode {
+            let tag_id = self.jingxuan_category().tag_id.to_owned();
+            if !self.jingxuan.loaded_once && !self.jingxuan.loading && self.jingxuan.error.is_none()
+            {
+                return Some((DouyinFeedRequest::Jingxuan { tag_id, page: 1 }, false));
+            }
+            if self.load_more_requested && !self.jingxuan.loading {
+                let page = self
+                    .jingxuan
+                    .next_cursor
+                    .as_deref()
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(self.jingxuan.page + 1);
+                return douyin_next_page_request(
+                    &self.jingxuan,
+                    true,
+                    DouyinFeedRequest::Jingxuan { tag_id, page },
                 );
             }
             return None;
@@ -960,6 +1024,9 @@ impl DouyinBrowse {
                 let append = self.collection.loaded_once;
                 self.collection.start(append);
             }
+            DouyinFeedRequest::Jingxuan { page, .. } => {
+                self.jingxuan.start(*page > 1);
+            }
         }
         self.load_more_requested = false;
     }
@@ -1021,6 +1088,16 @@ impl DouyinBrowse {
                     result.next_cursor.clone(),
                 );
             }
+            DouyinFeedRequest::Jingxuan { page, .. } => {
+                let append = *page > 1;
+                self.jingxuan.commit(
+                    items,
+                    *page,
+                    append,
+                    result.has_more,
+                    result.next_cursor.clone(),
+                );
+            }
         }
     }
 
@@ -1030,11 +1107,228 @@ impl DouyinBrowse {
             DouyinFeedRequest::Search { .. } => self.search.finish_error(message),
             DouyinFeedRequest::History { .. } => self.history.finish_error(message),
             DouyinFeedRequest::Collection { .. } => self.collection.finish_error(message),
+            DouyinFeedRequest::Jingxuan { .. } => self.jingxuan.finish_error(message),
         }
     }
 }
 
-/// 片库搜索与导航 Overlay 的状态（模态，打开时覆盖整个主界面）。
+#[derive(Clone, Debug)]
+pub struct HongguoBrowseItem {
+    pub film: &'static Film,
+}
+
+impl PartialEq for HongguoBrowseItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.film.id == other.film.id
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HongguoListState {
+    pub items: Vec<HongguoBrowseItem>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub loaded_once: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HongguoBrowse {
+    pub channel_index: usize,
+    pub home: HongguoListState,
+    pub search: HongguoListState,
+    pub search_keyword: String,
+    pub load_more_requested: bool,
+}
+
+impl HongguoBrowse {
+    pub fn reset_for_open(&mut self) {
+        self.channel_index = 0;
+        self.home = HongguoListState::default();
+        self.search = HongguoListState::default();
+        self.search_keyword.clear();
+        self.load_more_requested = false;
+    }
+
+    pub fn channel(&self) -> &'static str {
+        HONGGUO_CHANNELS
+            .get(self.channel_index)
+            .copied()
+            .unwrap_or(HONGGUO_CHANNELS[0])
+    }
+
+    pub fn set_channel(&mut self, index: usize) {
+        let index = index.min(HONGGUO_CHANNELS.len().saturating_sub(1));
+        if self.channel_index == index {
+            return;
+        }
+        self.channel_index = index;
+        self.home = HongguoListState::default();
+        self.load_more_requested = false;
+    }
+
+    pub fn request_more(&mut self) {
+        self.load_more_requested = true;
+    }
+
+    pub fn cancel_loading(&mut self) {
+        self.home.loading = false;
+        self.home.loading_more = false;
+        self.search.loading = false;
+        self.search.loading_more = false;
+    }
+
+    pub fn retry(&mut self) {
+        if !self.search_keyword.is_empty() {
+            self.search.error = None;
+            self.search.loaded_once = false;
+            self.search.loading = false;
+            self.search.loading_more = false;
+        } else {
+            self.home.error = None;
+            self.home.loaded_once = false;
+            self.home.loading = false;
+            self.home.loading_more = false;
+        }
+        self.load_more_requested = false;
+    }
+
+    pub fn is_loading(&self, query: &str) -> bool {
+        let query = query.trim();
+        if !query.is_empty() {
+            self.search_keyword == query && (self.search.loading || self.search.loading_more)
+        } else {
+            self.home.loading || self.home.loading_more
+        }
+    }
+
+    /// 计算下一次分页请求；`submitted` 为 false 时不会对输入中的关键词发起搜索。
+    pub fn next_request(&mut self, query: &str, submitted: bool) -> Option<HongguoFeedRequest> {
+        let keyword = query.trim();
+        if !keyword.is_empty() {
+            if !submitted {
+                return None;
+            }
+            if self.search_keyword != keyword {
+                self.search = HongguoListState::default();
+                self.search_keyword = keyword.to_owned();
+                self.load_more_requested = false;
+                if self.search.loading {
+                    return None;
+                }
+                let request = HongguoFeedRequest::Search {
+                    keyword: keyword.to_owned(),
+                    cursor: None,
+                };
+                self.search.loading = true;
+                self.search.error = None;
+                return Some(request);
+            }
+            if self.search.loading || self.search.loading_more || !self.search.loaded_once {
+                return None;
+            }
+            if self.search.error.is_some() {
+                return None;
+            }
+            if self.load_more_requested && self.search.has_more {
+                let cursor = self.search.next_cursor.clone();
+                self.load_more_requested = false;
+                self.search.loading_more = true;
+                return Some(HongguoFeedRequest::Search {
+                    keyword: keyword.to_owned(),
+                    cursor,
+                });
+            }
+            return None;
+        }
+        if self.home.loading || self.home.loading_more {
+            return None;
+        }
+        if !self.home.loaded_once || self.home.error.is_some() && self.home.items.is_empty() {
+            // 首次进入或空列表失败后重试。
+            if self.home.error.is_some() && !self.load_more_requested {
+                return None;
+            }
+            self.home.loading = true;
+            self.home.error = None;
+            return Some(HongguoFeedRequest::Discover {
+                channel: self.channel().to_owned(),
+                cursor: None,
+            });
+        }
+        if self.load_more_requested && self.home.has_more {
+            let cursor = self.home.next_cursor.clone();
+            self.load_more_requested = false;
+            self.home.loading_more = true;
+            return Some(HongguoFeedRequest::Discover {
+                channel: self.channel().to_owned(),
+                cursor,
+            });
+        }
+        None
+    }
+
+    fn commit_into(state: &mut HongguoListState, page: &HongguoBrowsePage, append: bool) {
+        if !append {
+            state.items.clear();
+        }
+        for series in &page.series {
+                let film: &'static Film = Box::leak(Box::new(hongguo_model::series_to_film(series)));
+            if !state.items.iter().any(|item| item.film.id == film.id) {
+                state.items.push(HongguoBrowseItem { film });
+            }
+        }
+        state.has_more = page.has_more;
+        state.next_cursor = page.next_cursor.clone();
+        state.loaded_once = true;
+        state.loading = false;
+        state.loading_more = false;
+        state.error = None;
+    }
+
+    pub fn commit_page(&mut self, request: &HongguoFeedRequest, page: &HongguoBrowsePage) -> bool {
+        match request {
+            HongguoFeedRequest::Discover { channel, cursor } => {
+                if channel != self.channel() {
+                    return false;
+                }
+                let append = cursor.is_some();
+                Self::commit_into(&mut self.home, page, append);
+                true
+            }
+            HongguoFeedRequest::Search { keyword, cursor } => {
+                if *keyword != self.search_keyword {
+                    return false;
+                }
+                let append = cursor.is_some();
+                Self::commit_into(&mut self.search, page, append);
+                true
+            }
+        }
+    }
+
+    pub fn fail(&mut self, request: &HongguoFeedRequest, message: String) {
+        match request {
+            HongguoFeedRequest::Discover { .. } => {
+                self.home.loading = false;
+                self.home.loading_more = false;
+                self.home.error = Some(message);
+                self.home.loaded_once = true;
+                self.load_more_requested = false;
+            }
+            HongguoFeedRequest::Search { .. } => {
+                self.search.loading = false;
+                self.search.loading_more = false;
+                self.search.error = Some(message);
+                self.search.loaded_once = true;
+                self.load_more_requested = false;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LibraryOverlay {
     pub open: bool,
@@ -1056,6 +1350,10 @@ pub struct LibraryOverlay {
     pub bili: BiliBrowse,
     /// 抖音浏览页状态（推荐 / 历史 / 收藏 / 搜索）。
     pub douyin: DouyinBrowse,
+    /// 红果短剧浏览页状态（推荐频道 / 搜索）。
+    pub hongguo: HongguoBrowse,
+    /// B 站 / 红果等手动搜索来源是否已提交当前关键词（输入时不自动搜索）。
+    pub search_submitted: bool,
     /// SMB 片库中当前的共享筛选（`None` 表示全部共享）。
     pub smb_share: Option<String>,
 }
@@ -1074,6 +1372,8 @@ impl Default for LibraryOverlay {
             jellyfin_path: Vec::new(),
             bili: BiliBrowse::default(),
             douyin: DouyinBrowse::default(),
+            hongguo: HongguoBrowse::default(),
+            search_submitted: false,
             smb_share: None,
         }
     }
@@ -1148,10 +1448,16 @@ impl LibraryOverlay {
         self.reveal = false;
         self.jellyfin_path.clear();
         self.smb_share = None;
+        self.search_submitted = false;
         if plugin::active() == plugin::SourceId::Bilibili {
             self.bili.reset_for_open(category);
-        } else if plugin::active() == plugin::SourceId::Douyin {
+        } else if matches!(
+            plugin::active(),
+            plugin::SourceId::Douyin | plugin::SourceId::DouyinJingxuan
+        ) {
             self.douyin.reset_for_open(category);
+        } else if plugin::active() == plugin::SourceId::Hongguo {
+            self.hongguo.reset_for_open();
         }
     }
 
@@ -1167,6 +1473,8 @@ impl LibraryOverlay {
         self.smb_share = None;
         self.bili.back_to_categories();
         self.douyin.cancel_loading();
+        self.hongguo.cancel_loading();
+        self.search_submitted = false;
     }
 
     /// 在片库浏览器左侧切换本地片库分类。
@@ -1255,12 +1563,36 @@ impl LibraryOverlay {
         self.selected = 0;
         self.scroll = 0.0;
         self.reveal = false;
+        self.search_submitted = false;
         if plugin::active() == plugin::SourceId::Bilibili
             && self.bili.search_keyword != self.query.trim()
         {
             self.bili.search = BiliListState::default();
             self.bili.search_keyword.clear();
             self.bili.load_more_requested = false;
+        }
+        if plugin::active() == plugin::SourceId::Hongguo
+            && self.hongguo.search_keyword != self.query.trim()
+        {
+            self.hongguo.search = HongguoListState::default();
+            self.hongguo.search_keyword.clear();
+            self.hongguo.load_more_requested = false;
+        }
+    }
+
+    /// 用户显式提交搜索（回车或点击搜索按钮）；B 站与红果短剧只在此时发起搜索。
+    pub fn submit_search(&mut self) {
+        if self.query.trim().is_empty() {
+            return;
+        }
+        self.search_submitted = true;
+        self.selected = 0;
+        self.scroll = 0.0;
+        self.reveal = false;
+        if self.bili_mode() {
+            self.bili.retry();
+        } else if self.hongguo_mode() {
+            self.hongguo.retry();
         }
     }
 
@@ -1291,7 +1623,7 @@ impl LibraryOverlay {
 
     /// 当前是否处于 Bilibili 全站搜索结果视图。
     pub fn bili_search_active(&self) -> bool {
-        self.bili_mode() && !self.query.trim().is_empty()
+        self.bili_mode() && self.search_submitted && !self.query.trim().is_empty()
     }
 
     fn bili_list_entries(section: &BiliListState, loading_text: &str) -> Vec<LibraryEntry> {
@@ -1330,6 +1662,21 @@ impl LibraryOverlay {
     fn bili_entries(&self) -> Vec<LibraryEntry> {
         let query = self.query.trim();
         if !query.is_empty() {
+            if !self.search_submitted {
+                let mut entries: Vec<LibraryEntry> = self
+                    .bili
+                    .search
+                    .items
+                    .iter()
+                    .filter(|_| self.bili.search_keyword == query)
+                    .map(|item| LibraryEntry::Film(item.film))
+                    .collect();
+                entries.push(LibraryEntry::BiliStatus {
+                    text: "输入关键词后按 Enter 或点击搜索".to_owned(),
+                    retry: false,
+                });
+                return entries;
+            }
             if self.bili.search_keyword != query {
                 let mut entries: Vec<LibraryEntry> = self
                     .bili
@@ -1375,6 +1722,9 @@ impl LibraryOverlay {
             return None;
         }
         let query = self.query.trim();
+        if !query.is_empty() && !self.search_submitted {
+            return Some("等待提交搜索".to_owned());
+        }
         if !query.is_empty() || self.bili_search_active() {
             let count = self.bili.search.items.len();
             let suffix = if self.bili.is_loading(&self.query) {
@@ -1426,9 +1776,117 @@ impl LibraryOverlay {
         }
     }
 
-    /// 当前来源是否为抖音插件。
+    /// 当前来源是否为红果短剧插件。
+    pub fn hongguo_mode(&self) -> bool {
+        plugin::active() == plugin::SourceId::Hongguo
+    }
+
+    pub fn set_hongguo_channel(&mut self, index: usize) {
+        self.hongguo.set_channel(index);
+        self.selected = 0;
+        self.scroll = 0.0;
+        self.reveal = false;
+    }
+
+    fn hongguo_list_entries(state: &HongguoListState, loading_text: &str) -> Vec<LibraryEntry> {
+        let mut entries: Vec<LibraryEntry> = state
+            .items
+            .iter()
+            .map(|item| LibraryEntry::Film(item.film))
+            .collect();
+        if let Some(error) = &state.error {
+            entries.push(LibraryEntry::BiliStatus {
+                text: format!("加载失败：{error} · 点击重试"),
+                retry: true,
+            });
+            return entries;
+        }
+        if state.loading || state.loading_more || !state.loaded_once {
+            let text = if state.items.is_empty() {
+                loading_text.to_owned()
+            } else {
+                "正在加载更多…".to_owned()
+            };
+            entries.push(LibraryEntry::BiliStatus { text, retry: false });
+            return entries;
+        }
+        if state.items.is_empty() {
+            entries.push(LibraryEntry::BiliStatus {
+                text: "这里还没有内容".to_owned(),
+                retry: false,
+            });
+        } else if state.has_more {
+            entries.push(LibraryEntry::BiliMore);
+        }
+        entries
+    }
+
+    fn hongguo_entries(&self) -> Vec<LibraryEntry> {
+        let query = self.query.trim();
+        if !query.is_empty() {
+            if !self.search_submitted {
+                let mut entries: Vec<LibraryEntry> = self
+                    .hongguo
+                    .search
+                    .items
+                    .iter()
+                    .filter(|_| self.hongguo.search_keyword == query)
+                    .map(|item| LibraryEntry::Film(item.film))
+                    .collect();
+                entries.push(LibraryEntry::BiliStatus {
+                    text: "输入关键词后按 Enter 或点击搜索".to_owned(),
+                    retry: false,
+                });
+                return entries;
+            }
+            if self.hongguo.search_keyword != query {
+                return vec![LibraryEntry::BiliStatus {
+                    text: "正在搜索红果短剧…".to_owned(),
+                    retry: false,
+                }];
+            }
+            return Self::hongguo_list_entries(&self.hongguo.search, "正在搜索红果短剧…");
+        }
+        Self::hongguo_list_entries(&self.hongguo.home, "正在加载红果短剧推荐…")
+    }
+
+    pub fn hongguo_summary(&self) -> Option<String> {
+        if !self.hongguo_mode() {
+            return None;
+        }
+        let query = self.query.trim();
+        if !query.is_empty() {
+            if !self.search_submitted {
+                return Some("等待提交搜索".to_owned());
+            }
+            let count = self.hongguo.search.items.len();
+            let suffix = if self.hongguo.is_loading(query) {
+                " · 加载中"
+            } else {
+                ""
+            };
+            return Some(format!("搜索 · {count} 部{suffix}"));
+        }
+        let count = self.hongguo.home.items.len();
+        let suffix = if self.hongguo.home.loading || self.hongguo.home.loading_more {
+            " · 加载中"
+        } else {
+            ""
+        };
+        Some(format!("{} · {count} 部{suffix}", self.hongguo.channel()))
+    }
+
+    /// 当前来源是否为抖音插件（含抖音精选）。
     pub fn douyin_mode(&self) -> bool {
-        plugin::active() == plugin::SourceId::Douyin
+        matches!(
+            plugin::active(),
+            plugin::SourceId::Douyin | plugin::SourceId::DouyinJingxuan
+        )
+    }
+
+    /// 当前来源是否为抖音精选插件。
+    pub fn douyin_jingxuan_mode(&self) -> bool {
+        plugin::active() == plugin::SourceId::DouyinJingxuan
     }
 
     /// 当前是否处于抖音全站搜索结果视图。
@@ -1488,6 +1946,9 @@ impl LibraryOverlay {
             }
             return Self::douyin_list_entries(&self.douyin.search, "正在搜索抖音视频…");
         }
+        if self.douyin.jingxuan_mode {
+            return Self::douyin_list_entries(&self.douyin.jingxuan, "正在加载抖音精选…");
+        }
         match self.douyin.tab {
             DouyinTab::Home => Self::douyin_list_entries(&self.douyin.home, "正在加载抖音推荐…"),
             DouyinTab::History => {
@@ -1513,6 +1974,14 @@ impl LibraryOverlay {
                 ""
             };
             return Some(format!("全站搜索 · {count} 部{suffix}"));
+        }
+        if self.douyin.jingxuan_mode {
+            let suffix = if self.douyin.jingxuan.loading || self.douyin.jingxuan.loading_more {
+                " · 加载中"
+            } else {
+                ""
+            };
+            return Some(format!("{} 部{suffix}", self.douyin.jingxuan.items.len()));
         }
         match self.douyin.tab {
             DouyinTab::Home => {
@@ -1558,6 +2027,9 @@ impl LibraryOverlay {
         }
         if self.douyin_mode() {
             return self.douyin_entries();
+        }
+        if self.hongguo_mode() {
+            return self.hongguo_entries();
         }
         if self.jellyfin_browsing() {
             let Some(tree) = active_server_tree() else {

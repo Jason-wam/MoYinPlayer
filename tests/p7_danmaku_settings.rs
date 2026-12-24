@@ -23,11 +23,16 @@ struct Harness {
     assets: Assets,
     state: PlaybackState,
     time: f64,
+    size: Vec2,
     last: Vec<eframe::egui::epaint::ClippedShape>,
 }
 
 impl Harness {
     fn new(state: PlaybackState) -> Self {
+        Self::with_size(state, Vec2::new(1440.0, 900.0))
+    }
+
+    fn with_size(state: PlaybackState, size: Vec2) -> Self {
         let ctx = Context::default();
         theme::install(&ctx);
         let assets = Assets::load(&ctx);
@@ -36,6 +41,7 @@ impl Harness {
             assets,
             state,
             time: 1.0,
+            size,
             last: Vec::new(),
         };
         h.frame();
@@ -46,7 +52,7 @@ impl Harness {
     fn run(&mut self, events: Vec<Event>) {
         self.time += DT;
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             ..Default::default()
@@ -135,6 +141,29 @@ impl Harness {
                 _ => None,
             })
             .collect()
+    }
+
+    fn text_top(&self, needle: &str) -> f32 {
+        self.last
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == needle => Some(text.pos.y),
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    fn text_rect_last(&self, needle: &str) -> Rect {
+        self.last
+            .iter()
+            .rev()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == needle => {
+                    Some(Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("未找到文本「{needle}」"))
     }
 
     fn text_width(&self, needle: &str) -> f32 {
@@ -239,6 +268,8 @@ fn danmaku_settings_normalize_and_roundtrip_config() {
     let normalized = DanmakuSettings {
         opacity: 5,
         font_size: 9,
+        area: 123,
+        density: 4,
         show_scrolling: false,
         show_top: true,
         show_bottom: false,
@@ -246,12 +277,20 @@ fn danmaku_settings_normalize_and_roundtrip_config() {
     .normalized();
     assert_eq!(normalized.opacity, 20);
     assert_eq!(normalized.font_size, 2);
+    assert_eq!(normalized.area, 100);
+    assert_eq!(normalized.density, 10);
     assert!(!normalized.show_scrolling);
+
+    // 显示区域 / 密度按 10% 吸附并限制在 10–100
+    assert_eq!(moban_player::model::danmaku::snap_layout_percent(47), 50);
+    assert_eq!(moban_player::model::danmaku::snap_layout_percent(3), 10);
 
     let cfg = AppConfig {
         danmaku: DanmakuSettings {
             opacity: 65,
             font_size: 2,
+            area: 60,
+            density: 80,
             show_scrolling: true,
             show_top: false,
             show_bottom: false,
@@ -295,15 +334,32 @@ fn danmaku_settings_ui_and_local_xml_render_flow() {
         "默认 90% 透明度应有主文本 alpha 230：{default_alphas:?}"
     );
 
-    // 打开播放设置：B 站来源下出现「弹幕显示」分区
+    // 播放设置菜单不再内嵌弹幕分区，只保留播放相关设置。
     h.state.popover = Some(Popover::Settings);
     h.frame();
     let texts = h.texts();
+    assert!(has(&texts, "播放设置"));
+    assert!(has(&texts, "画面缩放"));
+    for absent in ["弹幕透明度", "弹幕显示区域", "弹幕密度", "屏蔽类型"] {
+        assert!(!has(&texts, absent), "播放设置不应包含弹幕项「{absent}」");
+    }
+    h.state.popover = None;
+    h.frame();
+
+    // 点击弹幕按钮右侧的设置入口，打开独立的「弹幕设置」菜单。
+    let danmaku_label = h.text_rect_last("弹幕");
+    h.click(Pos2::new(
+        danmaku_label.right() + 20.0,
+        danmaku_label.center().y,
+    ));
+    assert_eq!(h.state.popover, Some(Popover::Danmaku));
+    let texts = h.texts();
     for expected in [
-        "播放设置",
-        "弹幕显示",
+        "弹幕设置",
         "DANMAKU",
         "弹幕透明度",
+        "弹幕显示区域",
+        "弹幕密度",
         "90%",
         "弹幕字号",
         "小",
@@ -315,26 +371,49 @@ fn danmaku_settings_ui_and_local_xml_render_flow() {
         "顶部弹幕",
         "底部弹幕",
     ] {
-        assert!(has(&texts, expected), "设置弹层缺少「{expected}」");
+        assert!(has(&texts, expected), "弹幕设置菜单缺少「{expected}」");
     }
+    assert!(!has(&texts, "播放设置"));
 
-    // 1440x900：浮层随弹幕分区变高，底部固定，透明度滑块中点 = 60%
-    h.click(Pos2::new(977.0, 615.0));
+    // 透明度滑块中点 = 60%：滑块轨道位于标签下方 31px，水平中点在弹层内居中。
+    let opacity_label = h.text_rect_last("弹幕透明度");
+    h.click(Pos2::new(
+        opacity_label.left() + 123.0,
+        opacity_label.top() + 31.0,
+    ));
     let opacity = h.state.danmaku.settings.opacity;
     assert!(
         (59..=61).contains(&opacity),
         "滑块中点应在 60% 附近：{opacity}"
     );
-    assert_eq!(h.state.popover, Some(Popover::Settings));
+    assert_eq!(h.state.popover, Some(Popover::Danmaku));
     assert!(has(&h.texts(), &format!("{opacity}%")));
 
+    // 显示区域滑块中点吸附到 60%
+    let area_label = h.text_rect_last("弹幕显示区域");
+    h.click(Pos2::new(
+        area_label.left() + 123.0,
+        area_label.top() + 31.0,
+    ));
+    assert_eq!(h.state.danmaku.settings.area, 60);
+    assert!(has(&h.texts(), "60%"));
+    // 密度滑块中点吸附到 60%
+    let density_label = h.text_rect_last("弹幕密度");
+    h.click(Pos2::new(
+        density_label.left() + 123.0,
+        density_label.top() + 31.0,
+    ));
+    assert_eq!(h.state.danmaku.settings.density, 60);
+
     // 字号切到「大」
-    h.click(Pos2::new(1080.0, 650.0));
+    let large = h.text_rect_last("大");
+    h.click(large.center());
     assert_eq!(h.state.danmaku.settings.font_size, 2);
     assert!(has(&h.texts(), "弹幕字号：大"));
 
-    // 关闭顶部弹幕类型
-    h.click(Pos2::new(900.0, 751.0));
+    // 关闭顶部弹幕类型（点击弹层内最后绘制的「顶部弹幕」行，避开视频弹幕文本）
+    let top_label = h.text_rect_last("顶部弹幕");
+    h.click(top_label.center());
     assert!(!h.state.danmaku.settings.show_top);
     assert!(h.state.danmaku.settings.show_scrolling);
     assert!(h.state.danmaku.settings.show_bottom);
@@ -373,6 +452,16 @@ fn danmaku_settings_ui_and_local_xml_render_flow() {
     assert_eq!(h.state.danmaku.settings.opacity, 20);
     h.state.apply(PlaybackAction::SetDanmakuOpacity(65), 2.3);
     h.state.apply(PlaybackAction::SetDanmakuFontSize(1), 2.4);
+    h.state.apply(PlaybackAction::SetDanmakuArea(5), 2.5);
+    assert_eq!(h.state.danmaku.settings.area, 10);
+    h.state.apply(PlaybackAction::SetDanmakuArea(250), 2.6);
+    assert_eq!(h.state.danmaku.settings.area, 100);
+    h.state.apply(PlaybackAction::SetDanmakuArea(40), 2.7);
+    h.state.apply(PlaybackAction::SetDanmakuDensity(5), 2.8);
+    assert_eq!(h.state.danmaku.settings.density, 10);
+    h.state.apply(PlaybackAction::SetDanmakuDensity(200), 2.9);
+    assert_eq!(h.state.danmaku.settings.density, 100);
+    h.state.apply(PlaybackAction::SetDanmakuDensity(70), 3.0);
 
     // 偏好随状态快照保存并恢复到新状态
     let captured = h.state.capture_config();
@@ -425,9 +514,10 @@ fn danmaku_settings_ui_and_local_xml_render_flow() {
     assert!(has(&texts, "本地滚动弹幕"));
     assert!(has(&texts, "本地顶部弹幕"));
 
-    lh.state.popover = Some(Popover::Settings);
+    lh.state.popover = Some(Popover::Danmaku);
     lh.frame();
-    assert!(has(&lh.texts(), "弹幕显示"));
+    assert!(has(&lh.texts(), "弹幕设置"));
+    assert!(has(&lh.texts(), "弹幕透明度"));
     lh.state
         .apply(PlaybackAction::ToggleDanmakuKind(DanmakuKind::Top), 3.0);
     lh.state.popover = None;
@@ -448,6 +538,37 @@ fn danmaku_settings_ui_and_local_xml_render_flow() {
     assert!(!has(&ph.texts(), "弹幕"));
 
     let _ = fs::remove_dir_all(&dir);
+    film::restore_demo_library();
+    plugin::reset();
+}
+
+#[test]
+fn danmaku_settings_popover_fits_default_window() {
+    plugin::reset();
+    if !plugin::is_enabled(SourceId::Bilibili) {
+        plugin::toggle(SourceId::Bilibili);
+    }
+    assert!(plugin::set_active(SourceId::Bilibili));
+    film::install_source_library(SourceId::Bilibili, vec![bili_film()]);
+
+    let mut state = PlaybackState::default();
+    let film_id = state.film().id.to_owned();
+    state.danmaku.begin(&film_id);
+    state.danmaku.finish(&film_id, sample_items());
+    state.position = 1.0;
+    state.popover = Some(Popover::Danmaku);
+
+    let h = Harness::with_size(state, Vec2::new(1200.0, 760.0));
+    let texts = h.texts();
+    assert!(has(&texts, "弹幕设置"));
+    assert!(has(&texts, "弹幕显示区域"));
+    assert!(has(&texts, "弹幕密度"));
+    let title_top = h.text_top("弹幕设置");
+    assert!(
+        title_top >= 12.0,
+        "默认 1200×760 窗口下弹幕设置浮层不应超出顶部：弹幕设置 y={title_top}"
+    );
+
     film::restore_demo_library();
     plugin::reset();
 }

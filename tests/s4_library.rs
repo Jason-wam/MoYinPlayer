@@ -134,7 +134,7 @@ fn open_library_action_closes_popover_and_resets_focus() {
 }
 
 #[test]
-fn play_library_film_loads_paused_and_current_film_keeps_state() {
+fn play_library_film_starts_directly_without_toast_and_replays_finished() {
     let mut state = PlaybackState::default();
     state.apply(
         PlaybackAction::OpenLibrary {
@@ -144,18 +144,17 @@ fn play_library_film_loads_paused_and_current_film_keeps_state() {
         1.0,
     );
 
-    // 选其他影片：载入为暂停态，Toast「已载入《X》」，Overlay 关闭
+    // 双击 / 点击播放：直接开始播放，保留上次进度，不弹 Toast，Overlay 关闭
     state.apply(PlaybackAction::PlayLibraryFilm(2), 1.2);
     assert_eq!(state.current, 2);
-    assert!(!state.playing);
+    assert!(state.playing);
     assert_eq!(state.position, 1122.0);
     assert!(!state.library.open);
-    assert_eq!(state.active_toast(1.2).unwrap().message, "已载入《盐湖》");
+    assert!(state.active_toast(1.2).is_none(), "开始播放不应弹 Toast");
 
-    // 已在放映的影片：不重载、保留播放状态，不产生新 Toast
-    state.toast = None;
+    // 已暂停的当前影片再次播放：直接继续，不产生 Toast
     state.apply(PlaybackAction::TogglePlay, 2.0);
-    assert!(state.playing);
+    assert!(!state.playing);
     state.apply(
         PlaybackAction::OpenLibrary {
             category: LibraryCategory::All,
@@ -165,19 +164,17 @@ fn play_library_film_loads_paused_and_current_film_keeps_state() {
     );
     state.apply(PlaybackAction::PlayLibraryFilm(2), 2.2);
     assert_eq!(state.current, 2);
-    assert!(state.playing, "选中当前影片不应暂停");
+    assert!(state.playing, "当前影片再次播放应直接继续");
     assert!(!state.library.open);
-    assert!(
-        state.active_toast(2.2).is_none(),
-        "开始播放与选中当前影片都不应弹 Toast"
-    );
+    assert!(state.active_toast(2.2).is_none(), "继续播放不应弹 Toast");
 
-    // 结束位置在片尾的影片：载入（暂停）保持片尾，不自动归零
+    // 已停在片尾的影片：自动播放应从片头开始
     state.positions[3] = 3510.0;
     state.apply(PlaybackAction::PlayLibraryFilm(3), 3.0);
     assert_eq!(state.current, 3);
-    assert!(!state.playing);
-    assert_eq!(state.position, 3510.0);
+    assert!(state.playing);
+    assert_eq!(state.position, 0.0);
+    assert!(state.active_toast(3.0).is_none());
 }
 
 // ── 无头界面交互 ────────────────────────────────────────────────
@@ -365,8 +362,9 @@ impl Harness {
     }
 
     fn open_library_all_from_nav(&mut self) {
-        // 左栏导航第二项「全部影片」中心 (128, 172)
-        self.click(Pos2::new(128.0, 172.0));
+        // 通过文本实际位置点击左栏导航第二项「全部影片」，避免左栏布局调整后坐标失效。
+        let pos = self.text_center(|t| t == "全部影片");
+        self.click(pos);
         assert!(self.state.library.open, "点击左栏导航应打开 Overlay");
     }
 }
@@ -647,15 +645,17 @@ fn wide_keyboard_grid_navigation_enter_and_shortcut_suppression() {
     assert!(has_text(&texts, "末场电影"));
     assert!(has_text(&texts, "THE LAST SCREENING"));
 
-    // Enter 打开选中影片并关闭 Overlay
+    // Enter 直接播放选中影片并关闭 Overlay，不弹 Toast
     h.key(Key::Enter);
     assert_eq!(h.state.current, 7);
-    assert!(!h.state.playing);
+    assert!(h.state.playing);
     assert!(!h.state.library.open);
-    assert_eq!(h.toast(), Some("已载入《末场电影》"));
+    assert_eq!(h.toast(), None);
 
-    // 关闭后全局快捷键恢复；开始播放不弹 Toast
-    h.state.toast = None;
+    // 关闭后全局快捷键恢复；暂停 / 继续不弹 Toast
+    h.key(Key::Space);
+    assert!(!h.state.playing);
+    assert_eq!(h.toast(), None);
     h.key(Key::Space);
     assert!(h.state.playing);
     assert_eq!(h.toast(), None);
@@ -679,23 +679,21 @@ fn wide_browser_single_click_selects_and_double_click_or_play_button_plays() {
     assert!(has_text(&texts, "NIGHT FLIGHT"));
     assert!(has_contains(&texts, "2019 · 周牧 · 惊悚 / 悬疑 · 1080P"));
 
-    // 点详情面板「播放」按钮：载入并关闭 Overlay
+    // 点详情面板「播放」按钮：直接开始播放并关闭 Overlay，不弹 Toast
     let play = h.overlay_text_center(|t| t == "播放");
     h.click(play);
     assert_eq!(h.state.current, 1);
-    assert!(!h.state.playing);
+    assert!(h.state.playing);
     assert!(!h.state.library.open);
-    assert_eq!(h.toast(), Some("已载入《夜航》"));
+    assert_eq!(h.toast(), None);
     let texts = h.overlay_texts();
     assert!(has_text(&texts, "夜航"));
-    assert!(has_text(&texts, "NIGHT FLIGHT"));
+    assert!(!has_text(&texts, "NIGHT FLIGHT"));
     assert!(!has_text(&texts, "8 / 24 · 本机片库"), "Overlay 已关闭");
 
-    // 开始播放后双击当前影片卡片：保留播放状态、不重载、不弹新 Toast
+    // 播放中双击当前影片卡片：保持播放状态、不弹新 Toast
     h.state.toast = None;
-    h.key(Key::Space);
     assert!(h.state.playing);
-    assert_eq!(h.toast(), None, "继续播放不应弹 Toast");
     h.open_library_all_from_nav();
     let pos = h.overlay_text_center(|t| t == "夜航");
     h.double_click(pos);
@@ -802,7 +800,7 @@ fn esc_priority_and_command_k_while_popover_open() {
     assert!(!h.state.immersive);
 
     // 工具浮层打开时 ⌘K 打开 Overlay：工具浮层被关掉；Esc 关闭 Overlay
-    h.click(Pos2::new(1054.0, 856.0));
+    h.click(Pos2::new(1016.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Settings));
     h.key_with(Key::K, Modifiers::COMMAND);
     assert!(h.state.library.open);
@@ -848,7 +846,7 @@ fn overlay_renders_in_wide_and_compact_window_sizes() {
     wide.key(Key::Enter);
     assert_eq!(wide.state.current, 3);
     assert!(!wide.state.library.open);
-    assert!(!wide.state.playing);
+    assert!(wide.state.playing, "Enter 激活片库影片应直接播放");
 
     // 960×640：降级为紧凑单列列表，单击只选中、双击才播放
     let mut compact = Harness::with_size(960.0, 640.0);
@@ -878,11 +876,11 @@ fn overlay_renders_in_wide_and_compact_window_sizes() {
     assert!(compact.state.library.open);
     assert_eq!(compact.state.current, 0);
 
-    // 双击才载入并关闭
+    // 双击直接开始播放并关闭
     compact.double_click(pos);
     assert_eq!(compact.state.current, 1);
     assert!(!compact.state.library.open);
-    assert!(!compact.state.playing);
+    assert!(compact.state.playing);
 
     // 紧凑列表仍可用键盘逐行移动并在列表内滚动
     compact.state.apply(
@@ -904,6 +902,7 @@ fn overlay_renders_in_wide_and_compact_window_sizes() {
     compact.key(Key::Enter);
     assert_eq!(compact.state.current, 7);
     assert!(!compact.state.library.open);
+    assert!(compact.state.playing);
 }
 
 #[test]

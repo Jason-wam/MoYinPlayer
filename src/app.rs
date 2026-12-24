@@ -20,6 +20,10 @@ use crate::media::douyin::{
     DouyinResolvedPlay, RemoteDouyinVideo,
 };
 use crate::media::engine::MediaEngine;
+use crate::media::hongguo::{
+    DownloadedHongguoCover, HongguoBrowsePage, HongguoClient, HongguoEpisode, HongguoError,
+    HongguoFeedRequest, HongguoResolvedPlay,
+};
 use crate::media::jellyfin::{
     self as jellyfin_media, FetchRequest, FetchedChildren, JellyfinAuthMode, JellyfinClient,
     JellyfinError, LazyConnectOutcome, ServerKind, DEFAULT_TIMEOUT as JELLYFIN_TIMEOUT,
@@ -32,6 +36,7 @@ use crate::model::bilibili::{self as bilibili_model, BilibiliPrefs};
 use crate::model::config::{self, AppConfig};
 use crate::model::douyin::{self as douyin_model, DouyinPrefs};
 use crate::model::film;
+use crate::model::hongguo as hongguo_model;
 use crate::model::jellyfin::{self, JellyfinPrefs};
 use crate::model::library::{BiliTab, DouyinTab, LibraryCategory};
 use crate::model::playback::{
@@ -43,7 +48,7 @@ use crate::model::smb::{self as smb_model, SmbPrefs};
 use crate::theme;
 
 pub const WINDOW_TITLE: &str = "墨映 MOYIN · 本地视频播放器";
-pub const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
+pub const DEFAULT_SIZE: [f32; 2] = [1200.0, 760.0];
 pub const MIN_SIZE: [f32; 2] = [960.0, 640.0];
 
 struct ScanJob {
@@ -53,7 +58,7 @@ struct ScanJob {
 
 /// 后台扫描结果：本地文件夹或网络串流。
 enum ScanResult {
-    Folder(PathBuf, ScanOutcome),
+    Folder(Vec<PathBuf>, ScanOutcome),
     Stream(String, ScanOutcome),
 }
 
@@ -119,6 +124,8 @@ type BilibiliFetchOutcome = (u64, Result<(String, BilibiliFetch), BilibiliError>
 struct BilibiliFetchJob {
     generation: u64,
     login_flow: bool,
+    /// 仅后台补齐缺失封面：成功后只写入海报文件并刷新纹理，不重装片库、不弹 Toast。
+    backfill_only: bool,
     join: Option<JoinHandle<()>>,
     rx: Receiver<BilibiliFetchOutcome>,
 }
@@ -198,7 +205,7 @@ type DouyinBrowseOutcome = (u64, Result<DouyinBrowsePage, DouyinError>);
 struct DouyinBrowseJob {
     generation: u64,
     request: DouyinFeedRequest,
-    ticket: (DouyinTab, String),
+    ticket: (DouyinTab, usize, String),
     target: BrowseTarget,
     join: Option<JoinHandle<()>>,
     rx: Receiver<DouyinBrowseOutcome>,
@@ -226,6 +233,43 @@ struct DouyinCollectionJob {
     generation: u64,
     join: Option<JoinHandle<()>>,
     rx: Receiver<DouyinCollectionOutcome>,
+}
+
+type HongguoBrowseOutcome = (u64, Result<HongguoBrowsePage, HongguoError>);
+
+/// 红果短剧推荐 / 搜索分页拉取任务（含该页封面）。
+struct HongguoBrowseJob {
+    generation: u64,
+    request: HongguoFeedRequest,
+    join: Option<JoinHandle<()>>,
+    rx: Receiver<HongguoBrowseOutcome>,
+}
+
+type HongguoEpisodesResult = (Vec<HongguoEpisode>, Vec<DownloadedHongguoCover>);
+type HongguoEpisodesOutcome = (
+    u64,
+    String,
+    String,
+    Result<HongguoEpisodesResult, HongguoError>,
+);
+
+/// 点击红果短剧剧集后后台拉取完整分集目录与封面。
+struct HongguoEpisodesJob {
+    generation: u64,
+    series_id: String,
+    join: Option<JoinHandle<()>>,
+    rx: Receiver<HongguoEpisodesOutcome>,
+}
+
+type HongguoPlayOutcome = (u64, String, u32, Result<HongguoResolvedPlay, HongguoError>);
+
+/// 点击播放红果短剧分集时后台解析播放地址与内容密钥。
+struct HongguoPlayJob {
+    generation: u64,
+    series_id: String,
+    episode: u32,
+    join: Option<JoinHandle<()>>,
+    rx: Receiver<HongguoPlayOutcome>,
 }
 
 #[derive(Clone)]
@@ -297,10 +341,60 @@ fn media_source_for(film: &film::Film) -> MediaSource {
     }
 }
 
+/// 平滑播放时钟：libmpv 的 `time-pos` 随视频帧更新（通常只有 24/25/30Hz），直接拿它做
+/// 弹幕进度会导致肉眼可见的阶梯式卡顿；这里用单调时钟在帧间插值，并缓慢向引擎位置校准。
+#[derive(Default)]
+struct SmoothPlaybackClock {
+    position: f64,
+    anchor: Option<Instant>,
+    rate: f32,
+    film_id: String,
+    active: bool,
+}
+
+impl SmoothPlaybackClock {
+    fn sample(
+        &mut self,
+        now: Instant,
+        film_id: &str,
+        engine_pos: f64,
+        rate: f32,
+        playing: bool,
+    ) -> f64 {
+        let predicted = match self.anchor {
+            Some(anchor) if self.active => {
+                self.position + now.duration_since(anchor).as_secs_f64() * f64::from(self.rate)
+            }
+            _ => self.position,
+        };
+        let reanchor = !playing
+            || !self.active
+            || self.anchor.is_none()
+            || self.film_id != film_id
+            || (self.rate - rate).abs() > 0.001
+            || (engine_pos - predicted).abs() > 0.25;
+        if reanchor {
+            self.position = engine_pos;
+            self.rate = rate;
+            self.film_id.clear();
+            self.film_id.push_str(film_id);
+            self.active = playing;
+            self.anchor = Some(now);
+            return engine_pos;
+        }
+        // 引擎位置按视频帧阶梯前进；只吸收 6% 的偏差做缓慢校准，避免把阶梯重新带回画面。
+        let corrected = predicted + (engine_pos - predicted) * 0.06;
+        self.position = corrected;
+        self.anchor = Some(now);
+        corrected
+    }
+}
+
 pub struct ShutterApp {
     assets: Assets,
     state: PlaybackState,
     engine: Option<MediaEngine>,
+    playback_clock: SmoothPlaybackClock,
     last_frame_seq: u64,
     last_seek_warning_seq: u64,
     /// 真实视频起播 / 缓冲检测：上次观察到的引擎位置、帧序号与活动时刻。
@@ -318,7 +412,7 @@ pub struct ShutterApp {
     scan_rx: Option<Receiver<ScanResult>>,
     scan_job: Option<ScanJob>,
     scanning: bool,
-    startup_scan: Option<PathBuf>,
+    startup_scan: Option<Vec<PathBuf>>,
     startup_remote: Option<String>,
     pending_autoplay: bool,
     config_path: PathBuf,
@@ -348,12 +442,12 @@ pub struct ShutterApp {
     bilibili_next_poll: Option<Instant>,
     bilibili_fetch_job: Option<BilibiliFetchJob>,
     bilibili_fetch_generation: u64,
+    bilibili_backfill_attempted: bool,
     startup_bilibili_cookie: Option<String>,
     activate_bilibili_after_connect: bool,
     bilibili_browse_job: Option<BilibiliBrowseJob>,
     bilibili_browse_generation: u64,
     collection_cover_job: Option<Receiver<Vec<String>>>,
-    bilibili_search_due: Option<(Instant, String)>,
     bilibili_play_job: Option<BilibiliPlayJob>,
     bilibili_play_generation: u64,
     danmaku_job: Option<DanmakuJob>,
@@ -380,6 +474,13 @@ pub struct ShutterApp {
     douyin_tracker: BilibiliProgressTracker,
     startup_douyin_cookie: Option<String>,
     startup_douyin_auto: bool,
+    hongguo_browse_job: Option<HongguoBrowseJob>,
+    hongguo_browse_generation: u64,
+    hongguo_episodes_job: Option<HongguoEpisodesJob>,
+    hongguo_episodes_generation: u64,
+    hongguo_play_job: Option<HongguoPlayJob>,
+    hongguo_play_generation: u64,
+    hongguo_auto_opened: bool,
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -422,6 +523,11 @@ impl ShutterApp {
             douyin_model::poster_dir(&config_root),
             douyin_model::poster_file_name,
         );
+        assets.register_poster_source(
+            "hongguo-",
+            hongguo_model::poster_dir(&config_root),
+            hongguo_model::poster_file_name,
+        );
 
         // 媒体服务器（Jellyfin / Emby）：先恢复凭据与片库缓存，再构建播放状态，保证缓存的真实片库直接生效。
         // 使用 lazy 启动恢复：不读取、不解码缓存海报，界面绘制到某部影片时再后台加载。
@@ -460,6 +566,7 @@ impl ShutterApp {
         ) {
             film::install_source_library(SourceId::Bilibili, startup_bilibili.films.clone());
         }
+        film::install_source_library(SourceId::Hongguo, Vec::new());
         let startup_douyin = douyin_model::prepare_startup(&config_root, &loaded.config.douyin);
         let douyin_warning = startup_douyin.warning.clone();
         let startup_warning = startup_libs
@@ -480,19 +587,26 @@ impl ShutterApp {
         let startup_douyin_cookie = non_empty_env("SHUTTER_DOUYIN_COOKIE");
         let startup_douyin_auto = non_empty_env("SHUTTER_DOUYIN_AUTO").as_deref() == Some("1");
         let recent_scan_dir = loaded.config.recent_scan_dir.clone();
+        let configured_local_dirs = loaded.config.local_directories();
         let startup_scan = if startup_remote.is_some()
             || startup_jellyfin.is_some()
             || startup_bilibili_cookie.is_some()
             || startup_douyin_cookie.is_some()
         {
             None
-        } else if env_scan.is_some() {
-            env_scan
+        } else if let Some(dir) = env_scan {
+            Some(vec![dir])
         } else if loaded.config.active_source.is_local() {
-            recent_scan_dir
-                .as_ref()
+            let dirs: Vec<PathBuf> = configured_local_dirs
+                .iter()
                 .map(PathBuf::from)
                 .filter(|dir| dir.is_dir())
+                .collect();
+            if dirs.is_empty() {
+                None
+            } else {
+                Some(dirs)
+            }
         } else {
             None
         };
@@ -509,6 +623,7 @@ impl ShutterApp {
             assets,
             state,
             engine: None,
+            playback_clock: SmoothPlaybackClock::default(),
             last_frame_seq: 0,
             last_seek_warning_seq: 0,
             loading_watch_pos: f64::NAN,
@@ -554,12 +669,12 @@ impl ShutterApp {
             bilibili_next_poll: None,
             bilibili_fetch_job: None,
             bilibili_fetch_generation: 0,
+            bilibili_backfill_attempted: false,
             startup_bilibili_cookie,
             activate_bilibili_after_connect: false,
             bilibili_browse_job: None,
             bilibili_browse_generation: 0,
             collection_cover_job: None,
-            bilibili_search_due: None,
             bilibili_play_job: None,
             bilibili_play_generation: 0,
             danmaku_job: None,
@@ -586,6 +701,13 @@ impl ShutterApp {
             douyin_tracker: BilibiliProgressTracker::default(),
             startup_douyin_cookie,
             startup_douyin_auto,
+            hongguo_browse_job: None,
+            hongguo_browse_generation: 0,
+            hongguo_episodes_job: None,
+            hongguo_episodes_generation: 0,
+            hongguo_play_job: None,
+            hongguo_play_generation: 0,
+            hongguo_auto_opened: false,
         };
         app.sync_film_meta();
         if film::active_source() == SourceId::Smb && !app.smb_prefs.is_empty() {
@@ -685,8 +807,23 @@ impl ShutterApp {
                 now,
             );
         }
-        if let Some(dir) = self.startup_scan.take() {
-            self.start_scan_path(dir, &ctx);
+        if !self.hongguo_auto_opened
+            && film::active_source() == SourceId::Hongguo
+            && !self.state.library.open
+            && !self.state.plugins_open
+        {
+            self.hongguo_auto_opened = true;
+            self.state.apply(
+                PlaybackAction::OpenLibrary {
+                    category: LibraryCategory::All,
+                    title: "全部影片",
+                },
+                0.0,
+            );
+            ctx.request_repaint();
+        }
+        if let Some(dirs) = self.startup_scan.take() {
+            self.start_scan_paths(dirs, &ctx);
         }
         self.poll_jellyfin(&ctx);
         self.poll_scan(&ctx);
@@ -712,6 +849,7 @@ impl ShutterApp {
         self.poll_jellyfin_frames(&ctx);
         self.ensure_jellyfin_folder_loaded(&ctx);
         self.poll_bilibili(&ctx);
+        self.ensure_bilibili_posters(&ctx);
         self.drive_bilibili(&ctx);
         self.poll_bilibili_browse(&ctx);
         self.poll_bilibili_play(&ctx);
@@ -729,6 +867,11 @@ impl ShutterApp {
         self.poll_douyin_report(&ctx);
         self.drive_douyin_browse(&ctx);
         self.track_douyin_progress(&ctx);
+        self.poll_hongguo_browse(&ctx);
+        self.poll_hongguo_episodes(&ctx);
+        self.poll_hongguo_play(&ctx);
+        self.drive_hongguo_browse(&ctx);
+        self.drive_hongguo_episodes(&ctx);
         self.assets.poll(&ctx);
         self.sync_subtitle_text();
 
@@ -755,15 +898,21 @@ impl ShutterApp {
                 .douyin_dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.busy);
-        if self.scanning
+        let hongguo_busy = self.hongguo_browse_job.is_some()
+            || self.hongguo_episodes_job.is_some()
+            || self.hongguo_play_job.is_some();
+        let playing_video = self.engine.as_ref().is_some_and(|_| self.state.playing);
+        if playing_video || self.state.video_loading {
+            // 播放中按显示器刷新率持续重绘，避免 16ms 定时器错过 vsync 后降到 ~30fps 导致弹幕卡顿。
+            ctx.request_repaint();
+        } else if self.scanning
             || self.smb_job.is_some()
             || self.jellyfin_job.is_some()
             || self.jellyfin_children_job.is_some()
             || self.jellyfin_frame_job.is_some()
             || bilibili_busy
             || douyin_busy
-            || self.state.video_loading
-            || self.engine.as_ref().is_some_and(|_| self.state.playing)
+            || hongguo_busy
         {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -776,7 +925,12 @@ impl ShutterApp {
     /// 应用层落盘快照：当前状态 + 最近扫描目录 + 凭据槽位，并保留其他来源片库已保存的记录。
     fn capture_persisted(&self) -> AppConfig {
         let mut cfg = self.state.capture_config();
-        cfg.recent_scan_dir = self.recent_scan_dir.clone();
+        cfg.recent_scan_dir = self
+            .state
+            .local_dirs
+            .first()
+            .cloned()
+            .or_else(|| self.recent_scan_dir.clone());
         cfg.credential_slots = self.credential_slots.clone();
         cfg.jellyfin = self.jellyfin_prefs.clone();
         cfg.emby = self.emby_prefs.clone();
@@ -900,7 +1054,9 @@ impl ShutterApp {
         let film = self.state.film();
         self.state.collection = match film::active_source() {
             SourceId::Bilibili => bilibili_model::collection_for_film_id(film.id),
-            SourceId::Douyin => douyin_model::collection_for_film_id(film.id),
+            SourceId::Douyin | SourceId::DouyinJingxuan => {
+                douyin_model::collection_for_film_id(film.id)
+            }
             _ => None,
         };
         let meta = scan::meta_for(film.id);
@@ -965,7 +1121,10 @@ impl ShutterApp {
             self.start_bilibili_play(bvid, ctx);
             return;
         }
-        if film::active_source() == SourceId::Douyin {
+        if matches!(
+            film::active_source(),
+            SourceId::Douyin | SourceId::DouyinJingxuan
+        ) {
             let Some(aweme_id) = self
                 .state
                 .film()
@@ -988,6 +1147,28 @@ impl ShutterApp {
             self.stop_engine();
             self.engine_error_notified = None;
             self.start_douyin_play(aweme_id, ctx);
+            return;
+        }
+        if film::active_source() == SourceId::Hongguo {
+            let Some((series_id, number)) =
+                crate::media::hongguo::parse_episode_film_id(self.state.film().id)
+            else {
+                self.stop_engine();
+                self.state.playing = false;
+                self.state.video_loading = false;
+                self.toast("该红果短剧条目缺少分集信息，无法解析播放地址", ctx);
+                return;
+            };
+            if let Some(play) = hongguo_model::cached_play(&series_id, number) {
+                let sources = play.stream_sources();
+                if let Some((primary, fallbacks)) = sources.split_first() {
+                    self.start_hongguo_engine(primary.clone(), fallbacks.to_vec());
+                    return;
+                }
+            }
+            self.stop_engine();
+            self.engine_error_notified = None;
+            self.start_hongguo_play(series_id, number, ctx);
             return;
         }
         let source = media_source_for(self.state.film());
@@ -1043,6 +1224,372 @@ impl ShutterApp {
         } else {
             self.state.subtitle_text = None;
         }
+    }
+
+    // ── 红果短剧：推荐 / 搜索分页、分集目录与播放解析 ─────────────────────
+
+    fn abandon_hongguo_browse_job(&mut self) {
+        self.hongguo_browse_generation = self.hongguo_browse_generation.wrapping_add(1);
+        self.hongguo_browse_job = None;
+        self.state.library.hongguo.cancel_loading();
+    }
+
+    fn abandon_hongguo_episodes_job(&mut self) {
+        self.hongguo_episodes_generation = self.hongguo_episodes_generation.wrapping_add(1);
+        self.hongguo_episodes_job = None;
+        self.state.pending_hongguo_series = None;
+    }
+
+    fn abandon_hongguo_play_job(&mut self) {
+        self.hongguo_play_generation = self.hongguo_play_generation.wrapping_add(1);
+        self.hongguo_play_job = None;
+        if self.engine.is_none() {
+            self.state.video_loading = false;
+        }
+    }
+
+    fn drive_hongguo_browse(&mut self, ctx: &Context) {
+        if film::active_source() != SourceId::Hongguo
+            || !self.state.library.hongguo_mode()
+            || !self.state.library.open
+        {
+            return;
+        }
+        if self.hongguo_browse_job.is_some() {
+            return;
+        }
+        let query = self.state.library.query.trim().to_owned();
+        let submitted = self.state.library.search_submitted;
+        let Some(request) = self.state.library.hongguo.next_request(&query, submitted) else {
+            return;
+        };
+        let generation = self.hongguo_browse_generation.wrapping_add(1);
+        self.hongguo_browse_generation = generation;
+        let (tx, rx) = mpsc::channel();
+        let ctx_for_thread = ctx.clone();
+        let request_for_thread = request.clone();
+        let join = std::thread::Builder::new()
+            .name("moyin-hongguo-browse".to_owned())
+            .spawn(move || {
+                let result = HongguoClient::new().fetch_browse_page(&request_for_thread);
+                let _ = tx.send((generation, result));
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        if let Some(join) = join {
+            self.hongguo_browse_job = Some(HongguoBrowseJob {
+                generation,
+                request,
+                join: Some(join),
+                rx,
+            });
+            ctx.request_repaint();
+        } else {
+            self.state
+                .library
+                .hongguo
+                .fail(&request, "无法启动红果短剧加载线程".to_owned());
+        }
+    }
+
+    fn poll_hongguo_browse(&mut self, ctx: &Context) {
+        let received = match self.hongguo_browse_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(message) => Some(message),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some((
+                    job.generation,
+                    Err(HongguoError::Network(
+                        "红果短剧加载任务意外中断，请重试".to_owned(),
+                    )),
+                )),
+            },
+            None => return,
+        };
+        let Some((generation, result)) = received else {
+            return;
+        };
+        let Some(job) = self.hongguo_browse_job.take() else {
+            return;
+        };
+        if let Some(join) = job.join {
+            let _ = join.join();
+        }
+        if generation != self.hongguo_browse_generation || job.generation != generation {
+            ctx.request_repaint();
+            return;
+        }
+        match result {
+            Ok(page) => {
+                let config_root = self.config_root();
+                let mut poster_ids = Vec::new();
+                for cover in &page.posters {
+                    if hongguo_model::write_poster_bytes(&config_root, cover).is_ok() {
+                        poster_ids.push(cover.film_id.clone());
+                    }
+                }
+                if !poster_ids.is_empty() {
+                    self.assets.invalidate_many(&poster_ids);
+                }
+                let appended = matches!(
+                    &job.request,
+                    HongguoFeedRequest::Discover {
+                        cursor: Some(_),
+                        ..
+                    } | HongguoFeedRequest::Search {
+                        cursor: Some(_),
+                        ..
+                    }
+                );
+                if self.state.library.hongguo.commit_page(&job.request, &page) && !appended {
+                    self.state.library.selected = 0;
+                    self.state.library.scroll = 0.0;
+                    self.state.library.reveal = false;
+                }
+            }
+            Err(err) => {
+                self.state.library.hongguo.fail(&job.request, err.message());
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn drive_hongguo_episodes(&mut self, ctx: &Context) {
+        let Some((series_id, title)) = self.state.pending_hongguo_series.clone() else {
+            return;
+        };
+        if let Some(job) = self.hongguo_episodes_job.as_ref() {
+            if job.series_id == series_id {
+                return;
+            }
+            self.abandon_hongguo_episodes_job();
+            self.state.pending_hongguo_series = Some((series_id.clone(), title.clone()));
+        }
+        self.state.pending_hongguo_series = None;
+        let generation = self.hongguo_episodes_generation.wrapping_add(1);
+        self.hongguo_episodes_generation = generation;
+        let (tx, rx) = mpsc::channel();
+        let ctx_for_thread = ctx.clone();
+        let sid_for_thread = series_id.clone();
+        let title_for_thread = title.clone();
+        let join = std::thread::Builder::new()
+            .name("moyin-hongguo-episodes".to_owned())
+            .spawn(move || {
+                let client = HongguoClient::new();
+                let result = client.fetch_episodes(&sid_for_thread).map(|episodes| {
+                    let (covers, _) = client.fetch_posters_for_episodes(&sid_for_thread, &episodes);
+                    (episodes, covers)
+                });
+                let _ = tx.send((generation, sid_for_thread, title_for_thread, result));
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        if let Some(join) = join {
+            self.hongguo_episodes_job = Some(HongguoEpisodesJob {
+                generation,
+                series_id,
+                join: Some(join),
+                rx,
+            });
+            self.begin_video_loading();
+            ctx.request_repaint();
+        } else {
+            self.state.video_loading = false;
+            self.state.playing = false;
+            self.toast("无法启动红果短剧分集加载线程", ctx);
+        }
+    }
+
+    fn poll_hongguo_episodes(&mut self, ctx: &Context) {
+        let received = match self.hongguo_episodes_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(message) => Some(message),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some((
+                    job.generation,
+                    job.series_id.clone(),
+                    String::new(),
+                    Err(HongguoError::Network(
+                        "红果短剧分集加载任务意外中断，请重试".to_owned(),
+                    )),
+                )),
+            },
+            None => return,
+        };
+        let Some((generation, series_id, title, result)) = received else {
+            return;
+        };
+        let Some(job) = self.hongguo_episodes_job.take() else {
+            return;
+        };
+        if let Some(join) = job.join {
+            let _ = join.join();
+        }
+        if generation != self.hongguo_episodes_generation || job.generation != generation {
+            ctx.request_repaint();
+            return;
+        }
+        match result {
+            Ok((episodes, covers)) => {
+                let config_root = self.config_root();
+                let mut poster_ids = Vec::new();
+                for cover in &covers {
+                    if hongguo_model::write_poster_bytes(&config_root, cover).is_ok() {
+                        poster_ids.push(cover.film_id.clone());
+                    }
+                }
+                if !poster_ids.is_empty() {
+                    self.assets.invalidate_many(&poster_ids);
+                }
+                if episodes.is_empty() {
+                    self.state.playing = false;
+                    self.state.video_loading = false;
+                    self.toast("红果短剧暂无可播放分集", ctx);
+                    ctx.request_repaint();
+                    return;
+                }
+                let films: Vec<film::Film> = episodes
+                    .iter()
+                    .map(|episode| hongguo_model::episode_to_film(&series_id, &title, episode))
+                    .collect();
+                hongguo_model::store_collection(&series_id, &title, &films);
+                self.state.collection = hongguo_model::collection_for_film_id(films[0].id);
+                self.state
+                    .install_browse_queue(SourceId::Hongguo, &films, None);
+                if let Some(index) = film::library()
+                    .iter()
+                    .position(|film| film.id == films[0].id)
+                {
+                    self.state.select_film(index, true);
+                    self.sync_film_meta();
+                    self.open_engine_for_current(ctx);
+                } else {
+                    self.state.playing = false;
+                    self.state.video_loading = false;
+                    self.toast("红果短剧分集加载失败", ctx);
+                }
+            }
+            Err(err) => {
+                self.state.playing = false;
+                self.state.video_loading = false;
+                self.toast(format!("红果短剧分集加载失败：{}", err.message()), ctx);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn start_hongguo_play(&mut self, series_id: String, episode: u32, ctx: &Context) {
+        if self
+            .hongguo_play_job
+            .as_ref()
+            .is_some_and(|job| job.series_id == series_id && job.episode == episode)
+        {
+            return;
+        }
+        self.abandon_hongguo_play_job();
+        let generation = self.hongguo_play_generation.wrapping_add(1);
+        self.hongguo_play_generation = generation;
+        let (tx, rx) = mpsc::channel();
+        let ctx_for_thread = ctx.clone();
+        let sid_for_thread = series_id.clone();
+        let join = std::thread::Builder::new()
+            .name("moyin-hongguo-play".to_owned())
+            .spawn(move || {
+                let result = HongguoClient::new().resolve_play(&sid_for_thread, episode);
+                let _ = tx.send((generation, sid_for_thread, episode, result));
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        if let Some(join) = join {
+            self.hongguo_play_job = Some(HongguoPlayJob {
+                generation,
+                series_id,
+                episode,
+                join: Some(join),
+                rx,
+            });
+            self.begin_video_loading();
+            ctx.request_repaint();
+        } else {
+            self.state.playing = false;
+            self.state.video_loading = false;
+            self.toast("无法启动红果短剧播放解析线程", ctx);
+        }
+    }
+
+    fn start_hongguo_engine(&mut self, source: MediaSource, fallbacks: Vec<MediaSource>) {
+        self.stop_engine();
+        self.engine_error_notified = None;
+        let engine = MediaEngine::open_source_with_fallbacks(
+            source,
+            fallbacks,
+            self.state.position,
+            self.state.playing,
+            self.state.audio_track,
+            self.state.rate(),
+            self.effective_volume(),
+        );
+        self.engine = Some(engine);
+        self.begin_video_loading();
+    }
+
+    fn poll_hongguo_play(&mut self, ctx: &Context) {
+        let received = match self.hongguo_play_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(message) => Some(message),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some((
+                    job.generation,
+                    job.series_id.clone(),
+                    job.episode,
+                    Err(HongguoError::Network(
+                        "红果短剧播放解析任务意外中断，请重试".to_owned(),
+                    )),
+                )),
+            },
+            None => None,
+        };
+        let Some((generation, series_id, episode, result)) = received else {
+            return;
+        };
+        let Some(job) = self.hongguo_play_job.take() else {
+            return;
+        };
+        if let Some(join) = job.join {
+            let _ = join.join();
+        }
+        if generation != self.hongguo_play_generation || job.generation != generation {
+            ctx.request_repaint();
+            return;
+        }
+        let current = crate::media::hongguo::parse_episode_film_id(self.state.film().id);
+        if current.as_ref() != Some(&(series_id.clone(), episode)) {
+            ctx.request_repaint();
+            return;
+        }
+        match result {
+            Ok(play) => {
+                hongguo_model::store_play(&series_id, episode, play.clone());
+                if self.state.playing {
+                    let sources = play.stream_sources();
+                    if let Some((primary, fallbacks)) = sources.split_first() {
+                        self.start_hongguo_engine(primary.clone(), fallbacks.to_vec());
+                    } else {
+                        self.state.playing = false;
+                        self.state.video_loading = false;
+                        self.toast("红果短剧播放失败：没有可用的视频流", ctx);
+                    }
+                } else {
+                    self.state.video_loading = false;
+                }
+            }
+            Err(err) => {
+                self.state.playing = false;
+                self.state.video_loading = false;
+                self.toast(format!("红果短剧播放失败：{}", err.message()), ctx);
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn start_bilibili_qr(&mut self, ctx: &Context) {
@@ -1116,10 +1663,80 @@ impl ShutterApp {
         self.bilibili_fetch_job = Some(BilibiliFetchJob {
             generation,
             login_flow,
+            backfill_only: false,
             join,
             rx,
         });
         ctx.request_repaint();
+    }
+
+    /// 后台静默补齐 Bilibili 缓存片库里缺失的封面（旧缓存只下载了前 48 张，后续更新不再截断）。
+    fn ensure_bilibili_posters(&mut self, ctx: &Context) {
+        if self.bilibili_backfill_attempted
+            || self.bilibili_fetch_job.is_some()
+            || film::active_source() != SourceId::Bilibili
+            || !self.real_mode()
+        {
+            return;
+        }
+        let root = self.config_root();
+        let missing = film::library().iter().any(|film| {
+            film.id.starts_with("bili-") && !bilibili_model::has_poster(&root, film.id)
+        });
+        if !missing {
+            return;
+        }
+        let Some(cookie) = bilibili_model::reusable_cookie() else {
+            return;
+        };
+        self.bilibili_backfill_attempted = true;
+        if self.bilibili_fetch_job.is_some() {
+            return;
+        }
+        self.bilibili_fetch_generation = self.bilibili_fetch_generation.wrapping_add(1);
+        let generation = self.bilibili_fetch_generation;
+        let (tx, rx) = mpsc::channel();
+        let ctx_for_thread = ctx.clone();
+        let join = std::thread::Builder::new()
+            .name("moyin-bili-poster-backfill".to_owned())
+            .spawn(move || {
+                let cookie_for_closure = cookie;
+                let result = BilibiliClient::new()
+                    .and_then(|client| client.fetch_library(&cookie_for_closure))
+                    .map(|fetch| (cookie_for_closure, fetch));
+                let _ = tx.send((generation, result));
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        self.bilibili_fetch_job = Some(BilibiliFetchJob {
+            generation,
+            login_flow: false,
+            backfill_only: true,
+            join,
+            rx,
+        });
+        ctx.request_repaint();
+    }
+
+    fn apply_bilibili_backfill(
+        &mut self,
+        result: Result<(String, BilibiliFetch), BilibiliError>,
+        ctx: &Context,
+    ) {
+        let Ok((_cookie, fetch)) = result else {
+            return;
+        };
+        let config_root = self.config_root();
+        let mut poster_ids = Vec::new();
+        for cover in &fetch.posters {
+            if bilibili_model::write_poster_bytes(&config_root, cover).is_ok() {
+                poster_ids.push(cover.film_id.clone());
+            }
+        }
+        if !poster_ids.is_empty() {
+            self.assets.invalidate_many(&poster_ids);
+            ctx.request_repaint();
+        }
     }
 
     fn abandon_bilibili_qr_jobs(&mut self) {
@@ -1138,7 +1755,6 @@ impl ShutterApp {
         self.abandon_bilibili_play_job();
         self.abandon_danmaku_job();
         self.state.danmaku.clear();
-        self.bilibili_search_due = None;
     }
 
     fn abandon_bilibili_browse_job(&mut self) {
@@ -1195,21 +1811,9 @@ impl ShutterApp {
                 return;
             }
         }
-        if !query.is_empty() && self.state.library.bili.search_keyword != query {
-            let now = Instant::now();
-            let due = match &self.bilibili_search_due {
-                Some((due, pending)) if pending == &query => *due,
-                _ => {
-                    let due = now + Duration::from_millis(380);
-                    self.bilibili_search_due = Some((due, query.clone()));
-                    due
-                }
-            };
-            if now < due {
-                ctx.request_repaint_after(due - now);
-                return;
-            }
-            self.bilibili_search_due = None;
+        if !query.is_empty() && !self.state.library.search_submitted {
+            // B 站搜索只在用户回车或点击搜索按钮后发起，输入过程中不自动请求。
+            return;
         }
         let Some((request, _append)) = self.state.library.bili.next_request(&query) else {
             return;
@@ -1751,9 +2355,14 @@ impl ShutterApp {
         }
     }
 
-    fn douyin_browse_ticket(&self) -> (DouyinTab, String) {
+    fn douyin_browse_ticket(&self) -> (DouyinTab, usize, String) {
         (
             self.state.library.douyin.tab,
+            if self.state.library.douyin.jingxuan_mode {
+                self.state.library.douyin.jingxuan_category_index
+            } else {
+                0
+            },
             self.state.library.query.trim().to_owned(),
         )
     }
@@ -1761,7 +2370,11 @@ impl ShutterApp {
     /// 按需驱动抖音浏览列表：首次进入 / 滚动加载更多 / 搜索防抖；
     /// 片库关闭时则按放映队列末尾需求继续分页拉取。
     fn drive_douyin_browse(&mut self, ctx: &Context) {
-        if film::active_source() != SourceId::Douyin || !self.state.library.douyin_mode() {
+        if !matches!(
+            film::active_source(),
+            SourceId::Douyin | SourceId::DouyinJingxuan
+        ) || !self.state.library.douyin_mode()
+        {
             return;
         }
         if !self.state.library.open {
@@ -1855,7 +2468,7 @@ impl ShutterApp {
                 self.douyin_browse_job = Some(DouyinBrowseJob {
                     generation,
                     request,
-                    ticket: (DouyinTab::Home, String::new()),
+                    ticket: (DouyinTab::Home, 0, String::new()),
                     target: BrowseTarget::Queue,
                     join: Some(join),
                     rx,
@@ -2140,7 +2753,11 @@ impl ShutterApp {
                 let belongs = current_aweme
                     .as_deref()
                     .is_some_and(|id| videos.iter().any(|v| v.aweme_id == id));
-                if film::active_source() == SourceId::Douyin && belongs {
+                if matches!(
+                    film::active_source(),
+                    SourceId::Douyin | SourceId::DouyinJingxuan
+                ) && belongs
+                {
                     if let Some(id) = current_aweme.as_deref() {
                         self.state.collection = douyin_model::collection_for_aweme_id(id);
                     }
@@ -2312,7 +2929,11 @@ impl ShutterApp {
 
     /// 跟踪当前抖音视频播放进度：暂停 / 切换影片 / 每 15 秒写入观看历史。
     fn track_douyin_progress(&mut self, ctx: &Context) {
-        let current_id = if film::active_source() == SourceId::Douyin && self.real_mode() {
+        let current_id = if matches!(
+            film::active_source(),
+            SourceId::Douyin | SourceId::DouyinJingxuan
+        ) && self.real_mode()
+        {
             self.state
                 .film()
                 .id
@@ -2381,7 +3002,11 @@ impl ShutterApp {
         self.credential_slots
             .remove(douyin_model::CREDENTIAL_SLOT_KEY);
         film::uninstall_source_library(SourceId::Douyin);
-        if film::active_source() == SourceId::Douyin {
+        film::uninstall_source_library(SourceId::DouyinJingxuan);
+        if matches!(
+            film::active_source(),
+            SourceId::Douyin | SourceId::DouyinJingxuan
+        ) {
             self.reload_library_state(&previous);
         }
         self.toast("已退出抖音登录并清除本地缓存", ctx);
@@ -2404,8 +3029,13 @@ impl ShutterApp {
         } else {
             None
         };
-        let aweme_id = if real && source == SourceId::Douyin {
+        let aweme_id = if real && matches!(source, SourceId::Douyin | SourceId::DouyinJingxuan) {
             douyin_model::aweme_id_from_film_id(&current_id).map(str::to_owned)
+        } else {
+            None
+        };
+        let hongguo = if real && source == SourceId::Hongguo {
+            crate::media::hongguo::parse_episode_film_id(&current_id)
         } else {
             None
         };
@@ -2419,7 +3049,7 @@ impl ShutterApp {
         } else {
             None
         };
-        if bvid.is_none() && aweme_id.is_none() && local_video.is_none() {
+        if bvid.is_none() && aweme_id.is_none() && hongguo.is_none() && local_video.is_none() {
             if self.danmaku_job.is_some() {
                 self.abandon_danmaku_job();
             }
@@ -2471,6 +3101,39 @@ impl ShutterApp {
                     let result = DouyinClient::new()
                         .and_then(|client| client.fetch_danmaku(&aweme_id, duration_secs))
                         .map_err(|err| err.user_message());
+                    let _ = tx.send((generation, film_id_for_thread, source, result));
+                    ctx_for_thread.request_repaint();
+                })
+                .ok();
+            if let Some(join) = join {
+                self.danmaku_job = Some(DanmakuJob {
+                    generation,
+                    film_id: current_id,
+                    source,
+                    notify_error: false,
+                    join: Some(join),
+                    rx,
+                });
+                ctx.request_repaint();
+            } else {
+                self.state.danmaku.fail(&current_id);
+            }
+            return;
+        }
+
+        if let Some((series_id, number)) = hongguo {
+            self.state.danmaku.begin(&current_id);
+            let generation = self.danmaku_generation.wrapping_add(1);
+            self.danmaku_generation = generation;
+            let film_id_for_thread = current_id.clone();
+            let (tx, rx) = mpsc::channel();
+            let ctx_for_thread = ctx.clone();
+            let join = std::thread::Builder::new()
+                .name("moyin-hongguo-danmaku".to_owned())
+                .spawn(move || {
+                    let result = HongguoClient::new()
+                        .fetch_danmaku(&series_id, number)
+                        .map_err(|err| err.message());
                     let _ = tx.send((generation, film_id_for_thread, source, result));
                     ctx_for_thread.request_repaint();
                 })
@@ -2938,13 +3601,21 @@ impl ShutterApp {
                 .as_ref()
                 .map(|job| job.login_flow)
                 .unwrap_or(false);
+            let backfill_only = self
+                .bilibili_fetch_job
+                .as_ref()
+                .is_some_and(|job| job.backfill_only);
             if let Some(job) = self.bilibili_fetch_job.take() {
                 if let Some(join) = job.join {
                     let _ = join.join();
                 }
             }
             if generation == self.bilibili_fetch_generation {
-                self.apply_bilibili_fetch_result(login_flow, result, ctx);
+                if backfill_only {
+                    self.apply_bilibili_backfill(result, ctx);
+                } else {
+                    self.apply_bilibili_fetch_result(login_flow, result, ctx);
+                }
             }
         }
     }
@@ -3863,32 +4534,84 @@ impl ShutterApp {
             self.toast("正在扫描文件夹，请稍候…", ctx);
             return;
         }
-        let Some(folder) = rfd::FileDialog::new()
-            .set_title("选择本地视频文件夹")
-            .pick_folder()
+        let Some(folders) = rfd::FileDialog::new()
+            .set_title("选择本地视频文件夹（可多选）")
+            .pick_folders()
         else {
             return;
         };
-        self.start_scan_path(folder, ctx);
+        if folders.is_empty() {
+            return;
+        }
+        self.set_local_dirs_from_paths(&folders);
+        self.save_config_now();
+        self.start_scan_paths(folders, ctx);
     }
 
-    fn start_scan_path(&mut self, folder: PathBuf, ctx: &Context) {
+    fn browse_local_dir(&mut self, ctx: &Context) {
+        let Some(dialog) = self.state.local_dialog.as_ref() else {
+            return;
+        };
+        let mut picker = rfd::FileDialog::new().set_title("添加本地视频文件夹（可多选）");
+        if let Some(start) = dialog
+            .dirs
+            .last()
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+        {
+            picker = picker.set_directory(start);
+        }
+        let Some(folders) = picker.pick_folders() else {
+            return;
+        };
+        if let Some(dialog) = self.state.local_dialog.as_mut() {
+            for folder in folders {
+                let dir = folder.to_string_lossy().into_owned();
+                if !dir.trim().is_empty() && !dialog.dirs.contains(&dir) {
+                    dialog.dirs.push(dir);
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn set_local_dirs_from_paths(&mut self, folders: &[PathBuf]) {
+        self.state.local_dirs = folders
+            .iter()
+            .map(|folder| folder.to_string_lossy().into_owned())
+            .collect();
+        self.recent_scan_dir = self.state.local_dirs.first().cloned();
+    }
+
+    fn start_scan_paths(&mut self, folders: Vec<PathBuf>, ctx: &Context) {
         if self.scanning {
             self.toast("正在扫描文件夹，请稍候…", ctx);
+            return;
+        }
+        if folders.is_empty() {
             return;
         }
         self.cancel_scan_job();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let (tx, rx) = mpsc::channel();
-        let root_for_thread = folder.clone();
+        let roots_for_thread: Vec<ScanRoot> =
+            folders.iter().cloned().map(ScanRoot::local).collect();
+        let folders_for_thread = folders.clone();
         let ctx_for_thread = ctx.clone();
         let join = std::thread::Builder::new()
             .name("shutter-scan".to_owned())
             .spawn(move || {
-                let outcome =
-                    scan::scan_folder(&root_for_thread, &|| worker_cancel.load(Ordering::Relaxed));
-                let _ = tx.send(ScanResult::Folder(root_for_thread, outcome));
+                let outcome = scan::scan_folders(
+                    &roots_for_thread,
+                    if roots_for_thread.len() > 1 {
+                        Some("本地片库")
+                    } else {
+                        None
+                    },
+                    &|| worker_cancel.load(Ordering::Relaxed),
+                );
+                let _ = tx.send(ScanResult::Folder(folders_for_thread, outcome));
                 ctx_for_thread.request_repaint();
             })
             .ok();
@@ -3897,7 +4620,12 @@ impl ShutterApp {
         self.scanning = true;
         self.stop_engine();
         self.state.playing = false;
-        self.toast(format!("正在扫描：{}", folder.display()), ctx);
+        let label = if folders.len() == 1 {
+            folders[0].display().to_string()
+        } else {
+            format!("{} 个文件夹", folders.len())
+        };
+        self.toast(format!("正在扫描：{label}"), ctx);
     }
 
     fn start_remote_stream(&mut self, url: String, ctx: &Context) {
@@ -3962,8 +4690,8 @@ impl ShutterApp {
                 }
             }
             match result {
-                ScanResult::Folder(root, outcome) => {
-                    self.apply_scan(Some(&root), None, outcome, ctx)
+                ScanResult::Folder(roots, outcome) => {
+                    self.apply_scan(Some(&roots), None, outcome, ctx)
                 }
                 ScanResult::Stream(url, outcome) => self.apply_scan(None, Some(&url), outcome, ctx),
             }
@@ -3972,7 +4700,7 @@ impl ShutterApp {
 
     fn apply_scan(
         &mut self,
-        root: Option<&std::path::Path>,
+        roots: Option<&[PathBuf]>,
         remote_url: Option<&str>,
         outcome: ScanOutcome,
         ctx: &Context,
@@ -3990,7 +4718,13 @@ impl ShutterApp {
             } else {
                 format!(
                     "未在 {} 找到可播放视频{detail}",
-                    root.map(|r| r.display().to_string()).unwrap_or_default()
+                    roots
+                        .map(|dirs| dirs
+                            .iter()
+                            .map(|r| r.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("、"))
+                        .unwrap_or_default()
                 )
             };
             self.toast(msg, ctx);
@@ -4017,10 +4751,30 @@ impl ShutterApp {
             film::install_remote_library(films);
         } else {
             film::install_library(films);
-            self.recent_scan_dir = root.map(|r| r.to_string_lossy().into_owned());
+            if let Some(dirs) = roots {
+                let configured: Vec<String> = dirs
+                    .iter()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .collect();
+                if self.state.local_dirs.is_empty() && !configured.is_empty() {
+                    self.state.local_dirs = configured;
+                }
+                self.recent_scan_dir = self.state.local_dirs.first().cloned();
+            }
         }
         self.state = PlaybackState::default();
         self.state.apply_saved(&previous);
+        if !remote {
+            if let Some(dirs) = roots {
+                if self.state.local_dirs.is_empty() {
+                    self.state.local_dirs = dirs
+                        .iter()
+                        .map(|dir| dir.to_string_lossy().into_owned())
+                        .collect();
+                }
+                self.recent_scan_dir = self.state.local_dirs.first().cloned();
+            }
+        }
         self.subtitle_film = None;
         self.subtitle_cues.clear();
         self.last_seek_warning_seq = 0;
@@ -4113,7 +4867,13 @@ impl ShutterApp {
                 return;
             }
         } else if self.state.playing {
-            self.state.set_engine_position(snap.position);
+            let rate = self.state.rate();
+            let film_id = self.state.film().id;
+            let playing = snap.playing && !snap.finished;
+            let smooth =
+                self.playback_clock
+                    .sample(Instant::now(), film_id, snap.position, rate, playing);
+            self.state.set_engine_position(smooth);
         }
 
         // 首帧未就绪时保持 loading；首帧出现后清掉，并在播放进度停滞超过 650ms 时
@@ -4150,40 +4910,58 @@ impl ShutterApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want));
                 ctx.request_repaint();
             }
+            PlaybackAction::ToggleWindowFill => {
+                // 从系统全屏切到窗口内「全窗口」时同步退出原生全屏。
+                let want = self.state.immersive;
+                let actual = ctx
+                    .input(|input| input.viewport().fullscreen)
+                    .unwrap_or(false);
+                if actual != want {
+                    self.fullscreen_pending = Some((want, Instant::now()));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(want));
+                }
+                ctx.request_repaint();
+            }
             PlaybackAction::ActivateLibraryEntry(_) => {
-                if matches!(film::active_source(), SourceId::Bilibili | SourceId::Douyin)
-                    && !self.state.library.open
-                    && !self.state.playing
-                {
-                    // 点击片库里的影片后模型已切到暂停态并建立放映队列，这里停掉旧片引擎。
-                    self.stop_engine();
+                // 激活影片后 Overlay 关闭：片库双击 / 详情「播放」都会直接起播。
+                // 文件夹、分区等激活后 Overlay 仍保持打开，不触碰引擎。
+                if !self.state.library.open && self.real_mode() {
                     self.sync_film_meta();
+                    self.stop_engine();
+                    if self.state.pending_hongguo_series.is_some() {
+                        // 红果短剧先拉取分集目录再起播第 1 集；此处只停旧引擎并保持 loading。
+                        self.state.video_loading = true;
+                        ctx.request_repaint();
+                    } else if self.state.playing {
+                        self.open_engine_for_current(ctx);
+                    }
                 }
             }
             PlaybackAction::OpenLibrary { .. } => {
                 self.abandon_bilibili_browse_job();
-                self.bilibili_search_due = None;
                 self.abandon_douyin_browse_job();
                 self.douyin_search_due = None;
+                self.abandon_hongguo_browse_job();
             }
             PlaybackAction::CloseLibrary => {
                 self.abandon_bilibili_browse_job();
-                self.bilibili_search_due = None;
                 self.abandon_douyin_browse_job();
                 self.douyin_search_due = None;
+                self.abandon_hongguo_browse_job();
             }
             PlaybackAction::SetLibraryQuery(_) => {
                 if film::active_source() == SourceId::Bilibili {
                     self.abandon_bilibili_browse_job();
-                    let query = self.state.library.query.trim().to_owned();
-                    self.bilibili_search_due = if query.is_empty() {
-                        None
-                    } else {
-                        Some((Instant::now() + Duration::from_millis(380), query))
-                    };
-                    ctx.request_repaint_after(Duration::from_millis(380));
+                    ctx.request_repaint();
                 }
-                if film::active_source() == SourceId::Douyin {
+                if film::active_source() == SourceId::Hongguo {
+                    self.abandon_hongguo_browse_job();
+                    ctx.request_repaint();
+                }
+                if matches!(
+                    film::active_source(),
+                    SourceId::Douyin | SourceId::DouyinJingxuan
+                ) {
                     self.abandon_douyin_browse_job();
                     let query = self.state.library.query.trim().to_owned();
                     self.douyin_search_due = if query.is_empty() {
@@ -4194,19 +4972,37 @@ impl ShutterApp {
                     ctx.request_repaint_after(Duration::from_millis(380));
                 }
             }
+            PlaybackAction::SubmitLibrarySearch => {
+                self.abandon_bilibili_browse_job();
+                self.abandon_hongguo_browse_job();
+                ctx.request_repaint();
+            }
             PlaybackAction::SetBiliTab(_)
             | PlaybackAction::BiliBack
             | PlaybackAction::LibraryBack
             | PlaybackAction::BiliRetry
             | PlaybackAction::SetDouyinTab(_)
-            | PlaybackAction::DouyinRetry => {
+            | PlaybackAction::SetDouyinJingxuanCategory(_)
+            | PlaybackAction::DouyinRetry
+            | PlaybackAction::SetHongguoChannel(_)
+            | PlaybackAction::HongguoRetry => {
                 self.abandon_bilibili_browse_job();
-                self.bilibili_search_due = None;
                 self.abandon_douyin_browse_job();
                 self.douyin_search_due = None;
+                self.abandon_hongguo_browse_job();
                 ctx.request_repaint();
             }
             PlaybackAction::ShowNotice(Notice::ImportScan) => self.start_scan_dialog(ctx),
+            PlaybackAction::BrowseLocalDir => self.browse_local_dir(ctx),
+            PlaybackAction::SubmitLocalDirs => {
+                let dirs = self.state.local_dirs.clone();
+                if dirs.is_empty() {
+                    return;
+                }
+                self.save_config_now();
+                let folders: Vec<PathBuf> = dirs.into_iter().map(PathBuf::from).collect();
+                self.start_scan_paths(folders, ctx);
+            }
             PlaybackAction::SelectFilm { .. }
             | PlaybackAction::StepFilm(_)
             | PlaybackAction::PlayCollectionFilm(_) => {
@@ -4228,11 +5024,28 @@ impl ShutterApp {
             PlaybackAction::SwitchSource(_) | PlaybackAction::TogglePlugin(_) => {
                 self.abandon_bilibili_browse_job();
                 self.abandon_bilibili_play_job();
-                self.bilibili_search_due = None;
                 self.abandon_douyin_browse_job();
                 self.abandon_douyin_play_job();
                 self.douyin_search_due = None;
+                self.abandon_hongguo_browse_job();
+                self.abandon_hongguo_episodes_job();
+                self.abandon_hongguo_play_job();
                 self.sync_after_source_change();
+                if film::active_source() == SourceId::Hongguo {
+                    // 红果短剧按需浏览：切过来直接打开片库并关闭插件面板。
+                    self.hongguo_auto_opened = true;
+                    if self.state.plugins_open {
+                        self.state.plugins_open = false;
+                        self.state.apply(PlaybackAction::ClosePluginPanel, 0.0);
+                    }
+                    self.state.apply(
+                        PlaybackAction::OpenLibrary {
+                            category: LibraryCategory::All,
+                            title: "全部影片",
+                        },
+                        0.0,
+                    );
+                }
                 if film::active_source() == SourceId::Smb
                     && !self.smb_prefs.is_empty()
                     && !film::using_real_library()
@@ -4333,15 +5146,24 @@ impl ShutterApp {
                 self.abandon_bilibili_jobs();
             }
             PlaybackAction::PlayLibraryFilm(index) => {
-                if self.real_mode() && *index == self.state.current {
+                if !self.real_mode() {
                     return;
                 }
-                if self.real_mode() {
-                    self.sync_film_meta();
-                    self.stop_engine();
+                if *index == self.state.current {
                     if self.state.playing {
-                        self.open_engine_for_current(ctx);
+                        if let Some(engine) = &self.engine {
+                            engine.seek(self.state.position);
+                            engine.set_playing(true);
+                        } else {
+                            self.open_engine_for_current(ctx);
+                        }
                     }
+                    return;
+                }
+                self.sync_film_meta();
+                self.stop_engine();
+                if self.state.playing {
+                    self.open_engine_for_current(ctx);
                 }
             }
             PlaybackAction::TogglePlay => {
@@ -4393,7 +5215,7 @@ impl ShutterApp {
             _ => {}
         }
         if matches!(action, PlaybackAction::NextRate) {
-            // 倍速切换会触发引擎内部 seek；保留当前画面直到新帧到达。
+            // 倍速切换原地换挡，不需要重载或 seek；请求重绘以尽快刷新倍速文案。
             ctx.request_repaint();
         }
     }
@@ -4450,4 +5272,58 @@ pub fn run() -> eframe::Result {
         native_options(),
         Box::new(|cc| Ok(Box::new(ShutterApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod playback_clock_tests {
+    use super::SmoothPlaybackClock;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn smooth_clock_interpolates_between_quantized_engine_samples() {
+        let mut clock = SmoothPlaybackClock::default();
+        let start = Instant::now();
+        // 模拟 30fps 视频的 time-pos 阶梯（每 33.3ms 前进 33.3ms），UI 每 16.7ms 采样一次。
+        let mut engine = 0.0;
+        let mut samples = Vec::new();
+        for frame in 0..12 {
+            if frame % 2 == 0 && frame > 0 {
+                engine += 1.0 / 30.0;
+            }
+            let now = start + Duration::from_micros(frame * 16_667);
+            samples.push(clock.sample(now, "bili-test", engine, 1.0, true));
+        }
+        for pair in samples.windows(2) {
+            let step = pair[1] - pair[0];
+            assert!(
+                (step - 0.0166).abs() < 0.004,
+                "相邻 UI 帧步进应接近均匀，而不是跟随引擎阶梯: {pair:?}"
+            );
+        }
+        assert!((samples.last().unwrap() - (11.0 / 60.0)).abs() < 0.05);
+    }
+
+    #[test]
+    fn smooth_clock_reanchors_on_pause_seek_and_rate_change() {
+        let mut clock = SmoothPlaybackClock::default();
+        let start = Instant::now();
+        assert_eq!(clock.sample(start, "a", 10.0, 1.0, true), 10.0);
+        let advanced = clock.sample(start + Duration::from_millis(500), "a", 10.5, 1.0, true);
+        assert!((advanced - 10.5).abs() < 0.02);
+        // 暂停：直接跟随引擎位置。
+        assert_eq!(
+            clock.sample(start + Duration::from_millis(600), "a", 10.5, 1.0, false),
+            10.5
+        );
+        // 拖动进度：偏差超过阈值立即重新锚定。
+        assert_eq!(
+            clock.sample(start + Duration::from_millis(700), "a", 42.0, 1.0, true),
+            42.0
+        );
+        // 倍速变化：重新锚定后按新速率推进。
+        let changed = clock.sample(start + Duration::from_millis(800), "a", 42.0, 2.0, true);
+        assert_eq!(changed, 42.0);
+        let fast = clock.sample(start + Duration::from_millis(1300), "a", 42.99, 2.0, true);
+        assert!((fast - 43.0).abs() < 0.05);
+    }
 }

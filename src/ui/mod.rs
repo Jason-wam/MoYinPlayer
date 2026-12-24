@@ -6,6 +6,7 @@ pub mod danmaku;
 pub mod douyin;
 pub mod draw;
 pub mod jellyfin;
+pub mod local;
 pub mod overlay;
 pub mod plugins;
 pub mod rail;
@@ -30,6 +31,9 @@ pub(crate) const MEDIA_ITEM_COVER_W: f32 = 112.0;
 pub(crate) const MEDIA_ITEM_COVER_H: f32 = 64.0;
 pub(crate) const MEDIA_ITEM_RADIUS: u8 = 8;
 pub(crate) const MEDIA_ITEM_COVER_RADIUS: u8 = 6;
+/// 媒体条目标题字号与行高（放映队列与合集卡片共用，最多两行）。
+pub(crate) const MEDIA_ITEM_TITLE_SIZE: f32 = 12.0;
+pub(crate) const MEDIA_ITEM_TITLE_LINE_H: f32 = 15.5;
 
 /// 主入口：在 ui 的整个区域内绘制首屏，应用本帧用户动作并绘制 Toast。
 pub fn show(ui: &mut Ui, assets: &Assets, state: &mut PlaybackState) {
@@ -71,6 +75,10 @@ where
             if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
                 actions.push(PlaybackAction::SubmitSmbShare);
             }
+        } else if state.local_dialog.is_some() {
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                actions.push(PlaybackAction::CloseLocalDialog);
+            }
         } else if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             actions.push(PlaybackAction::ClosePluginPanel);
         }
@@ -102,7 +110,12 @@ where
             actions.push(PlaybackAction::LibraryBack);
         }
         if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
-            actions.push(PlaybackAction::ActivateLibraryEntry(state.library.selected));
+            let manual_source = state.library.bili_mode() || state.library.hongguo_mode();
+            if manual_source && !query_empty && !state.library.search_submitted {
+                actions.push(PlaybackAction::SubmitLibrarySearch);
+            } else {
+                actions.push(PlaybackAction::ActivateLibraryEntry(state.library.selected));
+            }
         }
     } else if !ui.ctx().egui_wants_keyboard_input() {
         // 全局快捷键（仅无修饰键；输入框聚焦时不触发）。
@@ -112,6 +125,8 @@ where
                 actions.push(PlaybackAction::ClosePopover);
             } else if state.immersive {
                 actions.push(PlaybackAction::ToggleImmersive);
+            } else if state.window_fill {
+                actions.push(PlaybackAction::ToggleWindowFill);
             }
         }
         // ⌘K / Ctrl+K：打开片库搜索（默认「全部影片」分类）。
@@ -164,9 +179,13 @@ where
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);
         block_under_overlay(&mut view, rect, state.library.open || state.plugins_open);
         center::draw(&mut view, rect);
-    } else if width <= 1080.0 {
-        // 窄屏单栏折叠：左栏隐藏，中栏与右栏上下堆叠，整页可纵向滚动（参考稿 @media(max-width:1080px)）。
-        draw_narrow(ui, assets, state, &mut actions, rect, now);
+    } else if state.window_fill || width <= 1080.0 {
+        // 小尺寸（≤1080）或「全窗口」模式：画面铺满窗口，控制面板悬浮在中央并随鼠标移动显隐。
+        let mut view = View::new(ui, assets, state, &mut actions, compact, now);
+        view.narrow = width <= 1080.0;
+        view.window_player = true;
+        block_under_overlay(&mut view, rect, state.library.open || state.plugins_open);
+        center::draw_window_player(&mut view, rect);
     } else {
         let (pad_y, pad_x, gap, rail_w, side_w) = if compact {
             (12.0, 14.0, 12.0, 206.0, 258.0)
@@ -237,7 +256,8 @@ where
         let dialog_open = state.jellyfin_dialog.is_some()
             || state.bilibili_dialog.is_some()
             || state.douyin_dialog.is_some()
-            || state.smb_dialog.is_some();
+            || state.smb_dialog.is_some()
+            || state.local_dialog.is_some();
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);
         if dialog_open {
             view.blocked_rect = Some(rect);
@@ -259,6 +279,10 @@ where
     if state.plugins_open && state.smb_dialog.is_some() {
         let mut view = View::new(ui, assets, state, &mut actions, compact, now);
         smb::draw(&mut view, rect);
+    }
+    if state.plugins_open && state.local_dialog.is_some() {
+        let mut view = View::new(ui, assets, state, &mut actions, compact, now);
+        local::draw(&mut view, rect);
     }
 
     let had_actions = !actions.is_empty();
@@ -283,110 +307,6 @@ where
         paint_toast(ui, rect, toast, now, state.immersive);
         // Toast 淡入/淡出需要连续帧。
         ctx.request_repaint_after(Duration::from_millis(16));
-    }
-}
-
-/// ≤1080 单栏折叠布局：中栏在上、右栏在下（队列限高 420），整页按内容高度纵向滚动。
-fn draw_narrow(
-    ui: &mut Ui,
-    assets: &Assets,
-    state: &mut PlaybackState,
-    actions: &mut Vec<PlaybackAction>,
-    rect: Rect,
-    now: f64,
-) {
-    const PAD: f32 = 12.0;
-    const COL_GAP: f32 = 12.0;
-
-    let col_w = (rect.width() - PAD * 2.0).max(0.0);
-    let col_x = rect.left() + PAD;
-    let center_h = center::narrow_height(col_w);
-    let side_h = side::natural_height(ui.painter(), state, col_w);
-    let content_h = PAD + center_h + COL_GAP + side_h + PAD;
-    let max_scroll = (content_h - rect.height()).max(0.0);
-    let scroll = state.page_scroll.clamp(0.0, max_scroll);
-
-    let center_top = rect.top() + PAD - scroll;
-    let center_rect = Rect::from_min_max(
-        Pos2::new(col_x, center_top),
-        Pos2::new(col_x + col_w, center_top + center_h),
-    );
-    let side_top = center_rect.bottom() + COL_GAP;
-    let side_rect = Rect::from_min_max(
-        Pos2::new(col_x, side_top),
-        Pos2::new(col_x + col_w, side_top + side_h),
-    );
-
-    let queue_count = state.queue_count();
-    let queue_view = side::queue_viewport(side_rect, true, queue_count);
-    let queue_max = side::queue_max_scroll(side_rect, true, queue_count);
-
-    if !state.library.open && !state.plugins_open {
-        if state.page_scroll > max_scroll + 0.01 {
-            actions.push(PlaybackAction::SetPageScroll(max_scroll));
-        }
-        if state.queue_scroll > queue_max + 0.01 {
-            actions.push(PlaybackAction::SetQueueScroll(queue_max));
-        }
-        let wheel = ui.input(|input| input.smooth_scroll_delta.y);
-        if wheel.abs() > 0.01 && !state.queue_reveal {
-            let pointer = ui.input(|input| input.pointer.hover_pos());
-            let over_queue = state.side_tab == SideTab::Queue
-                && pointer.is_some_and(|pos| queue_view.contains(pos));
-            if over_queue {
-                // 指针在队列上：先滚队列，滚到边界后剩余滚动量继续带动整页（滚动链）。
-                let target = (state.queue_scroll - wheel).clamp(0.0, queue_max);
-                let applied = state.queue_scroll - target;
-                if applied.abs() > 0.01 {
-                    actions.push(PlaybackAction::SetQueueScroll(target));
-                }
-                let leftover = wheel - applied;
-                if leftover.abs() > 0.01 {
-                    let next = (scroll - leftover).clamp(0.0, max_scroll);
-                    if (next - scroll).abs() > 0.01 {
-                        actions.push(PlaybackAction::SetPageScroll(next));
-                    }
-                }
-            } else {
-                let next = (scroll - wheel).clamp(0.0, max_scroll);
-                if (next - scroll).abs() > 0.01 {
-                    actions.push(PlaybackAction::SetPageScroll(next));
-                }
-            }
-        }
-    }
-
-    {
-        let mut view = View::new(ui, assets, state, actions, true, now);
-        view.narrow = true;
-        block_under_overlay(&mut view, rect, state.library.open || state.plugins_open);
-        center::draw(&mut view, center_rect);
-    }
-    {
-        let mut view = View::new(ui, assets, state, actions, true, now);
-        view.narrow = true;
-        block_under_overlay(&mut view, rect, state.library.open || state.plugins_open);
-        side::draw(&mut view, side_rect, true);
-    }
-
-    // 整页滚动指示条（内容高于窗口时出现）
-    if max_scroll > 0.0 && !state.library.open && !state.plugins_open {
-        let p = ui.painter();
-        let track = Rect::from_min_max(
-            Pos2::new(rect.right() - 5.0, rect.top() + PAD),
-            Pos2::new(rect.right() - 2.0, rect.bottom() - PAD),
-        );
-        let view_h = rect.height();
-        let thumb_h = (view_h * view_h / content_h.max(view_h)).clamp(36.0, track.height());
-        let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
-        let thumb = Rect::from_min_size(
-            Pos2::new(
-                track.left(),
-                track.top() + ratio * (track.height() - thumb_h),
-            ),
-            Vec2::new(3.0, thumb_h),
-        );
-        p.rect_filled(thumb, CornerRadius::same(2), theme::rgba(235, 244, 240, 42));
     }
 }
 

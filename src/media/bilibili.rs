@@ -14,6 +14,7 @@ use std::time::Duration;
 use super::danmaku::parse_seg_reply;
 use super::source::MediaSource;
 use crate::model::danmaku::DanmakuItem;
+use crate::model::text::normalize_display_text;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PASSENGER_BASE: &str = "https://passport.bilibili.com";
@@ -29,8 +30,8 @@ const MAX_DANMAKU_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const DANMAKU_SEGMENT_SECS: u64 = 360;
 const DANMAKU_MAX_SEGMENTS: u64 = 64;
 const POSTER_WORKERS: usize = 4;
-pub const POSTER_LIMIT: usize = 48;
-const BROWSE_POSTER_LIMIT: usize = 12;
+pub const POSTER_LIMIT: usize = 512;
+const BROWSE_POSTER_LIMIT: usize = BROWSE_PAGE_SIZE;
 const BROWSE_PAGE_SIZE: usize = 20;
 const WATCH_LATER_LIMIT: usize = 100;
 const FAV_FOLDER_LIMIT: usize = 8;
@@ -1556,12 +1557,14 @@ fn sanitize_title(raw: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&amp;", "&")
+    let unescaped = out
+        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
-        .replace("&#x27;", "'")
+        .replace("&#x27;", "'");
+    normalize_display_text(&unescaped)
 }
 
 fn normalize_image_url(raw: &str) -> String {

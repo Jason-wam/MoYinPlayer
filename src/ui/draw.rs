@@ -33,8 +33,10 @@ pub struct View<'a> {
     pub now: f64,
     /// 工具浮层打开时，浮层占据的屏幕区域；其下的界面交互暂时屏蔽，避免点穿。
     pub blocked_rect: Option<Rect>,
-    /// 是否为 ≤1080 的单栏折叠布局（片名 / 控制条 / 元信息按窄屏规格绘制）。
+    /// 是否为 ≤1080 的小尺寸布局（用于隐藏小尺寸下无需提供的工具按钮）。
     pub narrow: bool,
+    /// 是否处于「全窗口」播放布局：画面铺满窗口，控制面板悬浮在窗口中央。
+    pub window_player: bool,
 }
 
 impl<'a> View<'a> {
@@ -55,6 +57,7 @@ impl<'a> View<'a> {
             now,
             blocked_rect: None,
             narrow: false,
+            window_player: false,
         }
     }
 
@@ -186,6 +189,34 @@ pub fn layout_wrapped(
 ) -> Arc<Galley> {
     let mut job = LayoutJob::default();
     job.wrap.max_width = max_width.max(1.0);
+    job.append(
+        text,
+        0.0,
+        TextFormat {
+            font_id: font,
+            color,
+            extra_letter_spacing: tracking,
+            line_height,
+            ..Default::default()
+        },
+    );
+    painter.layout_job(job)
+}
+
+/// 自动换行为最多两行，超出后截断并追加省略号（用于合集 / 队列条目标题）。
+pub fn layout_two_line(
+    painter: &Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    tracking: f32,
+    max_width: f32,
+    line_height: Option<f32>,
+) -> Arc<Galley> {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = max_width.max(1.0);
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = true;
     job.append(
         text,
         0.0,
@@ -517,6 +548,20 @@ pub fn image_cover(ui: &mut Ui, texture: TextureId, texture_size: Vec2, rect: Re
         .maintain_aspect_ratio(false)
         .corner_radius(CornerRadius::same(radius));
     ui.put(rect, widget);
+}
+
+/// 按纹理真实尺寸以 cover 方式裁切铺满目标矩形，避免固定比例卡片里的海报被挤压变形。
+pub fn image_cover_texture(
+    ui: &mut Ui,
+    assets: &Assets,
+    texture: TextureId,
+    rect: Rect,
+    radius: u8,
+) {
+    let size = assets
+        .texture_size(texture)
+        .unwrap_or_else(|| Vec2::new(16.0, 9.0));
+    image_cover(ui, texture, size, rect, radius);
 }
 
 /// 以自适应宽度方式把图片铺满容器宽度并居中（保持源宽高比）；若高度超出容器则改为按高度约束，避免裁切溢出。

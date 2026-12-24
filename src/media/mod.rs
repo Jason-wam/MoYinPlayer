@@ -1,10 +1,11 @@
-//! 媒体层（M2）：内嵌 FFmpeg 探测与解码、cpal 音频输出、真实文件夹扫描、外挂字幕。
+//! 媒体层（M2）：FFmpeg 探测与缩略图、libmpv 播放（软渲染直出 RGBA）、真实文件夹扫描、外挂字幕。
 
 pub mod bilibili;
 pub mod danmaku;
 pub mod douyin;
 pub mod douyin_sign;
 pub mod engine;
+pub mod hongguo;
 pub mod jellyfin;
 pub mod probe;
 pub mod scan;

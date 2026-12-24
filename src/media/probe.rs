@@ -254,13 +254,15 @@ fn extract_thumb(
     if width == 0 || height == 0 {
         return Err("视频画面尺寸无效".to_owned());
     }
+    // 先按源比例缩放到刚好覆盖目标尺寸，再居中裁切到 out_w×out_h，避免竖屏/方图被压扁。
+    let (scaled_w, scaled_h) = cover_scale_dims(width, height, out_w, out_h);
     let mut scaler = scaling::Context::get(
         decoder.format(),
         width,
         height,
         format::Pixel::RGBA,
-        out_w,
-        out_h,
+        scaled_w,
+        scaled_h,
         scaling::Flags::BILINEAR,
     )
     .map_err(|e| e.to_string())?;
@@ -296,9 +298,11 @@ fn extract_thumb(
             scaler.run(&frame, &mut rgba).map_err(|e| e.to_string())?;
             let stride = rgba.stride(0);
             let row = out_w as usize * 4;
+            let offset_x = ((scaled_w.saturating_sub(out_w)) / 2) as usize * 4;
+            let offset_y = (scaled_h.saturating_sub(out_h) / 2) as usize;
             let mut out = Vec::with_capacity(row * out_h as usize);
             for y in 0..out_h as usize {
-                let start = y * stride;
+                let start = (y + offset_y) * stride + offset_x;
                 out.extend_from_slice(&rgba.data(0)[start..start + row]);
             }
             let (mean, contrast) = luma_stats(&out);
@@ -315,6 +319,25 @@ fn extract_thumb(
     match best {
         Some((_, out)) => Ok((out_w, out_h, out)),
         None => Err("未能解码首帧".to_owned()),
+    }
+}
+
+/// 计算把 `src_w×src_h` 以 cover 方式填满 `out_w×out_h` 时的中间缩放尺寸（保持源比例，中间图不小于目标）。
+fn cover_scale_dims(src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        return (out_w.max(1), out_h.max(1));
+    }
+    let src_wider = u64::from(src_w) * u64::from(out_h) > u64::from(out_w) * u64::from(src_h);
+    if src_wider {
+        let scaled_w = ((u64::from(src_w) * u64::from(out_h) + u64::from(src_h) - 1)
+            / u64::from(src_h))
+        .max(u64::from(out_w));
+        (scaled_w as u32, out_h)
+    } else {
+        let scaled_h = ((u64::from(src_h) * u64::from(out_w) + u64::from(src_w) - 1)
+            / u64::from(src_w))
+        .max(u64::from(out_h));
+        (out_w, scaled_h as u32)
     }
 }
 
@@ -440,4 +463,19 @@ fn civil_year(secs: u64) -> u16 {
     let mp = (5 * doy + 2) / 153;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     (y + if month <= 2 { 1 } else { 0 }) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cover_scale_dims;
+
+    #[test]
+    fn cover_scale_dims_preserves_aspect_and_covers_target() {
+        assert_eq!(cover_scale_dims(1920, 1080, 320, 180), (320, 180));
+        assert_eq!(cover_scale_dims(300, 300, 320, 180), (320, 320));
+        assert_eq!(cover_scale_dims(720, 960, 320, 180), (320, 427));
+        assert_eq!(cover_scale_dims(1220, 2656, 320, 180), (320, 697));
+        assert_eq!(cover_scale_dims(720, 542, 320, 180), (320, 241));
+        assert_eq!(cover_scale_dims(2560, 1080, 320, 180), (427, 180));
+    }
 }

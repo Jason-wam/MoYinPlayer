@@ -378,7 +378,7 @@ fn favorite_and_bookmark_buttons_work_from_header() {
 fn audio_popover_selects_track_without_click_through() {
     let mut h = Harness::new();
     // 音轨按钮位于工具区第二项
-    h.click(Pos2::new(955.0, 856.0));
+    h.click(Pos2::new(917.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Audio));
     let texts = h.frame();
     assert!(has_text(&texts, "声音与字幕"));
@@ -403,7 +403,7 @@ fn subtitle_track_selection_blocks_timeline_and_outside_click_closes() {
     let mut h = Harness::new();
     let start = h.state.position;
 
-    h.click(Pos2::new(955.0, 856.0));
+    h.click(Pos2::new(917.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Audio));
 
     // 点浮层背景空白处（标题右侧）不关闭
@@ -425,7 +425,7 @@ fn subtitle_track_selection_blocks_timeline_and_outside_click_closes() {
     assert!(!has_text(&texts, "别回头，灯还亮着。"));
 
     // 再打开后点浮层外部（片名空白处）关闭，不改变选项
-    h.click(Pos2::new(955.0, 856.0));
+    h.click(Pos2::new(917.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Audio));
     h.click(Pos2::new(350.0, 694.0));
     assert_eq!(h.state.popover, None);
@@ -433,16 +433,16 @@ fn subtitle_track_selection_blocks_timeline_and_outside_click_closes() {
     assert_eq!(h.state.subtitle_track, 1);
 
     // 再点同一按钮也会收起
-    h.click(Pos2::new(955.0, 856.0));
+    h.click(Pos2::new(917.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Audio));
-    h.click(Pos2::new(955.0, 856.0));
+    h.click(Pos2::new(917.0, 856.0));
     assert_eq!(h.state.popover, None);
 }
 
 #[test]
 fn settings_popover_toggles_switches_and_esc_closes() {
     let mut h = Harness::new();
-    h.click(Pos2::new(1054.0, 856.0));
+    h.click(Pos2::new(1016.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Settings));
     let texts = h.frame();
     assert!(has_text(&texts, "播放设置"));
@@ -496,7 +496,7 @@ fn settings_popover_toggles_switches_and_esc_closes() {
     assert!(h.state.settings.original_frame_rate);
 
     // 重新打开后 Esc 关闭
-    h.click(Pos2::new(1054.0, 856.0));
+    h.click(Pos2::new(1016.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Settings));
     h.key(Key::Escape);
     assert_eq!(h.state.popover, None);
@@ -506,7 +506,7 @@ fn settings_popover_toggles_switches_and_esc_closes() {
 #[test]
 fn esc_closes_popover_before_exiting_immersive() {
     let mut h = Harness::new();
-    h.click(Pos2::new(1054.0, 856.0));
+    h.click(Pos2::new(1016.0, 856.0));
     assert_eq!(h.state.popover, Some(Popover::Settings));
 
     // F 进入沉浸（浮层保持打开）
@@ -516,7 +516,7 @@ fn esc_closes_popover_before_exiting_immersive() {
     assert_eq!(h.toast(), Some("已进入全屏播放"));
     let texts = h.frame();
     assert!(!has_text(&texts, "接下来播放"), "沉浸模式应隐藏右栏");
-    assert!(!has_text(&texts, "本地来源"), "沉浸模式应隐藏左栏");
+    assert!(!has_text(&texts, "片库来源"), "沉浸模式应隐藏左栏");
     assert!(has_text(&texts, "播放设置"), "浮层仍可显示");
 
     // 第一次 Esc：关浮层
@@ -529,7 +529,7 @@ fn esc_closes_popover_before_exiting_immersive() {
     assert_eq!(h.toast(), Some("已退出全屏播放"));
     let texts = h.frame();
     assert!(has_text(&texts, "接下来播放"));
-    assert!(has_text(&texts, "本地来源"));
+    assert!(has_text(&texts, "片库来源"));
 
     // 点击全屏按钮进入，再次点击退出（全屏布局中控制条贴底，按钮位于右下角约 (1396, 866)）
     h.click(Pos2::new(1092.0, 856.0));
@@ -596,7 +596,7 @@ fn immersive_and_min_size_layout_stay_usable() {
     assert!(has_text(&texts, "已暂停"));
     assert!(!has_text(&texts, "声音与字幕"));
     assert!(!has_text(&texts, "接下来播放"));
-    assert!(!has_text(&texts, "本地来源"));
+    assert!(!has_text(&texts, "片库来源"));
 
     // 最小窗口 960×640 的全屏布局不应 panic，画面叠层与控制条仍在
     let mut small = Harness::with_size(960.0, 640.0);
@@ -609,14 +609,11 @@ fn immersive_and_min_size_layout_stay_usable() {
 }
 
 #[test]
-fn rail_import_and_transport_emit_toasts() {
+fn rail_transport_emits_toasts() {
     let mut h = Harness::new();
-    // 左栏底部「导入文件夹」按钮：rail 底部 15+40 处，中心约 (128, 851)
+    // 左栏底部导入文件夹按钮已移除：点击旧位置不应产生任何 Toast。
     h.click(Pos2::new(128.0, 851.0));
-    assert_eq!(
-        h.toast(),
-        Some("演示界面：已扫描 Movies 文件夹，新增 0 个文件")
-    );
+    assert_eq!(h.toast(), None);
 
     // 下一部按钮：切换影片 Toast
     h.click(Pos2::new(793.0, 856.0));
