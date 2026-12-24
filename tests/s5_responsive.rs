@@ -8,7 +8,9 @@ use eframe::egui::{
 
 use moban_player::assets::Assets;
 use moban_player::model::film::{format_clock, FILMS};
-use moban_player::model::playback::{PlaybackAction, PlaybackState, Popover, SideTab};
+use moban_player::model::playback::{
+    PlaybackAction, PlaybackState, Popover, SideTab, SIDE_MAX_W, SIDE_MIN_W,
+};
 use moban_player::{theme, ui};
 
 const DT: f64 = 1.0 / 60.0;
@@ -175,6 +177,41 @@ impl Harness {
         for _ in 0..16 {
             self.frame();
         }
+    }
+
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.run(vec![Event::PointerMoved(from)], DT);
+        self.frame();
+        self.run(
+            vec![
+                Event::PointerMoved(from),
+                Event::PointerButton {
+                    pos: from,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            DT,
+        );
+        for step in 1..=10 {
+            let t = step as f32 / 10.0;
+            let pos = from + (to - from) * t;
+            self.run(vec![Event::PointerMoved(pos)], DT);
+        }
+        self.run(
+            vec![
+                Event::PointerMoved(to),
+                Event::PointerButton {
+                    pos: to,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            DT,
+        );
+        self.frame();
     }
 
     fn toast(&self) -> Option<&str> {
@@ -773,4 +810,54 @@ fn main_title_font_stays_compact() {
         max_h <= 39.0,
         "主界面标题字号应收敛，实际标题高度 {max_h}px"
     );
+}
+
+#[test]
+fn side_panel_width_is_clamped_and_persisted_in_config() {
+    let mut state = PlaybackState::default();
+    assert_eq!(state.side_width, 0.0, "默认使用布局自带宽度");
+    state.apply(PlaybackAction::SetSideWidth(380.0), 1.0);
+    assert_eq!(state.side_width, 380.0);
+    state.apply(PlaybackAction::SetSideWidth(10.0), 1.1);
+    assert_eq!(state.side_width, SIDE_MIN_W);
+    state.apply(PlaybackAction::SetSideWidth(9999.0), 1.2);
+    assert_eq!(state.side_width, SIDE_MAX_W);
+    state.apply(PlaybackAction::SetSideWidth(f32::NAN), 1.3);
+    assert_eq!(state.side_width, 0.0);
+
+    state.apply(PlaybackAction::SetSideWidth(380.0), 1.4);
+    let cfg = state.capture_config().normalized();
+    assert_eq!(cfg.side_width, 380.0);
+    let mut restored = PlaybackState::default();
+    restored.apply_saved(&cfg);
+    assert_eq!(restored.side_width, 380.0);
+}
+
+#[test]
+fn dragging_side_panel_left_edge_resizes_queue_panel() {
+    let mut h = Harness::new(1440.0, 900.0);
+    let geo = ui::shell_geometry(h.size());
+    assert_eq!(geo.side.width(), 292.0);
+    // 手柄位于中间栏与右栏间隙的中心。
+    let from = Pos2::new(geo.side.left() - 7.0, geo.side.center().y);
+    let to = Pos2::new(from.x - 80.0, from.y);
+    h.drag(from, to);
+    assert!(
+        (h.state.side_width - 372.0).abs() <= 1.0,
+        "向左拖动应加宽右栏，实际 {}",
+        h.state.side_width
+    );
+    let resized = ui::shell_geometry_with_side(h.size(), h.state.side_width);
+    assert!((resized.side.width() - 372.0).abs() < 0.5);
+    assert!((resized.side.left() - (geo.side.left() - 80.0)).abs() < 1.0);
+    let texts = h.frame();
+    assert!(has_text(&texts, "接下来播放"));
+    assert!(has_text(&texts, "OFFLINE READY"));
+
+    // 向右拖动超过下限时停在最小宽度，不把面板拖没。
+    let from2 = Pos2::new(resized.side.left() - 7.0, resized.side.center().y);
+    h.drag(from2, Pos2::new(from2.x + 600.0, from2.y));
+    assert_eq!(h.state.side_width, SIDE_MIN_W);
+    let narrowed = ui::shell_geometry_with_side(h.size(), h.state.side_width);
+    assert!((narrowed.side.width() - SIDE_MIN_W).abs() < 0.5);
 }

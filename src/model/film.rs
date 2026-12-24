@@ -59,6 +59,54 @@ pub const EMPTY_FILM: Film = Film {
     chapters: &[],
 };
 
+/// 本地片库已配置目录但尚未扫描完成时的占位影片，避免展示内置演示影片。
+pub const LOCAL_EMPTY_FILM: Film = Film {
+    id: "local-empty",
+    cn: "本地片库暂无视频",
+    en: "LOCAL LIBRARY",
+    img: "hero.jpg",
+    alt: "本地片库暂无内容",
+    year: 2026,
+    director: "",
+    genre: "",
+    duration: 0,
+    progress: 0,
+    res: "",
+    spec: "",
+    audio: "AAC 2.0",
+    size: "—",
+    rating: "—",
+    file: "",
+    path: "",
+    sub: "打开片库实时扫描本地目录，或在片库来源中设置目录",
+    want: false,
+    chapters: &[],
+};
+
+/// SMB 片库只列出了文件夹、尚未打开任何含视频的目录时的占位影片。
+pub const SMB_EMPTY_FILM: Film = Film {
+    id: "smb-empty",
+    cn: "局域网共享",
+    en: "SMB LAN",
+    img: "hero.jpg",
+    alt: "局域网共享目录",
+    year: 2026,
+    director: "",
+    genre: "",
+    duration: 0,
+    progress: 0,
+    res: "",
+    spec: "",
+    audio: "AAC 2.0",
+    size: "—",
+    rating: "—",
+    file: "",
+    path: "",
+    sub: "打开片库按需浏览共享文件夹",
+    want: false,
+    chapters: &[],
+};
+
 pub const FILMS: [Film; 8] = [
     Film {
         id: "mist-harbor",
@@ -523,14 +571,20 @@ pub fn path_is_remote(path: &str) -> bool {
     crate::media::source::is_remote_url(path)
 }
 
-/// 用真实扫描结果替换运行期片库并切回本地来源，返回影片数量。旧片库占用的少量内存随扫描次数增长（每次最多几 KB）。
-pub fn install_library(films: Vec<Film>) -> usize {
+/// 安装本地运行期片库但不切换当前来源（启动时先占位，避免展示内置演示影片）。
+pub fn install_local_library(films: Vec<Film>) -> usize {
     let leaked: &'static [Film] = Box::leak(films.into_boxed_slice());
     let count = leaked.len();
     if let Ok(mut guard) = RUNTIME_LIBRARY.write() {
         *guard = Some(leaked);
     }
     REMOTE_RUNTIME.store(false, Ordering::Relaxed);
+    count
+}
+
+/// 用真实扫描结果替换运行期片库并切回本地来源，返回影片数量。旧片库占用的少量内存随扫描次数增长（每次最多几 KB）。
+pub fn install_library(films: Vec<Film>) -> usize {
+    let count = install_local_library(films);
     plugin::set_active(SourceId::Local);
     count
 }

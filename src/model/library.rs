@@ -2,8 +2,8 @@
 
 use super::bilibili;
 use super::douyin as douyin_model;
-use super::hongguo as hongguo_model;
 use super::film::{self, Film};
+use super::hongguo as hongguo_model;
 use super::jellyfin::{self, LibraryNode, LibraryNodeKind};
 use super::plugin;
 use super::smb;
@@ -62,7 +62,7 @@ pub fn films_in(category: LibraryCategory) -> Vec<&'static Film> {
     match category {
         LibraryCategory::Now | LibraryCategory::All => film::library().iter().collect(),
         LibraryCategory::Watch => film::library().iter().filter(|f| f.want).collect(),
-        LibraryCategory::History => film::library().iter().filter(|f| f.progress > 0).collect(),
+        LibraryCategory::History => super::history::films(),
     }
 }
 
@@ -1275,7 +1275,7 @@ impl HongguoBrowse {
             state.items.clear();
         }
         for series in &page.series {
-                let film: &'static Film = Box::leak(Box::new(hongguo_model::series_to_film(series)));
+            let film: &'static Film = Box::leak(Box::new(hongguo_model::series_to_film(series)));
             if !state.items.iter().any(|item| item.film.id == film.id) {
                 state.items.push(HongguoBrowseItem { film });
             }
@@ -1356,6 +1356,8 @@ pub struct LibraryOverlay {
     pub search_submitted: bool,
     /// SMB 片库中当前的共享筛选（`None` 表示全部共享）。
     pub smb_share: Option<String>,
+    /// SMB 按需浏览路径（存放当前进入的各层文件夹绝对路径）；空表示顶层。
+    pub smb_path: Vec<String>,
 }
 
 impl Default for LibraryOverlay {
@@ -1375,6 +1377,7 @@ impl Default for LibraryOverlay {
             hongguo: HongguoBrowse::default(),
             search_submitted: false,
             smb_share: None,
+            smb_path: Vec::new(),
         }
     }
 }
@@ -1392,27 +1395,34 @@ impl LibraryOverlay {
         films
     }
 
-    /// 当前来源是否为 SMB / 局域网共享。
+    /// 当前来源是否为 SMB / 局域网共享（全局播放记录不分共享）。
     pub fn smb_mode(&self) -> bool {
-        plugin::active() == plugin::SourceId::Smb
+        !self.global_history_mode() && plugin::active() == plugin::SourceId::Smb
     }
 
-    /// SMB 共享筛选行：配置里的共享 + 当前片库中出现的共享标记，附带各自影片数。
+    /// 是否处于 SMB 文件夹浏览（无搜索词时按目录逐层列出）。
+    pub fn smb_browsing(&self) -> bool {
+        self.smb_mode() && self.query.trim().is_empty()
+    }
+
+    /// SMB 共享筛选行：已连接根目录的标签，附带各自已加载影片数。
     pub fn smb_shares(&self) -> Vec<(String, usize)> {
         let films = film::library();
-        let mut names: Vec<String> = smb::prefs()
-            .shares
-            .iter()
-            .map(|share| share.display_name())
+        let mut names: Vec<String> = smb::roots()
+            .into_iter()
+            .map(|root| root.label.trim().to_owned())
+            .filter(|name| !name.is_empty())
             .collect();
-        for film in films {
-            if let Some(name) = film.genre.strip_prefix("SMB · ") {
-                let name = name.trim();
-                if !name.is_empty() && !names.iter().any(|item| item == name) {
-                    names.push(name.to_owned());
-                }
-            }
+        if names.is_empty() {
+            // 尚未连接完成时先展示配置里的共享名，避免侧栏空白。
+            names = smb::prefs()
+                .shares
+                .iter()
+                .filter(|share| !share.share.trim().is_empty())
+                .map(|share| share.display_name())
+                .collect();
         }
+        names.dedup();
         names
             .into_iter()
             .map(|name| {
@@ -1425,15 +1435,119 @@ impl LibraryOverlay {
             .collect()
     }
 
-    /// 切换 SMB 共享筛选并回到结果顶部。
+    /// 切换 SMB 共享筛选并回到顶层目录。
     pub fn set_smb_share(&mut self, share: Option<String>) {
         self.smb_share = share
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        self.smb_path.clear();
         self.query.clear();
         self.selected = 0;
         self.scroll = 0.0;
         self.reveal = false;
+    }
+
+    fn append_smb_listing_entries(
+        &self,
+        entries: &mut Vec<LibraryEntry>,
+        listing: &smb::SmbListing,
+    ) {
+        if let Some(error) = &listing.error {
+            entries.push(LibraryEntry::BiliStatus {
+                text: format!("加载失败：{error} · 点击重试"),
+                retry: true,
+            });
+            return;
+        }
+        if listing.loading && listing.entries.is_empty() {
+            entries.push(LibraryEntry::BiliStatus {
+                text: "正在加载文件夹…".to_owned(),
+                retry: false,
+            });
+            return;
+        }
+        let films = film::library();
+        for item in &listing.entries {
+            if item.is_dir {
+                let loaded = smb::dir_loaded(&item.path);
+                entries.push(LibraryEntry::Folder {
+                    id: item.path.clone(),
+                    name: item.name.clone(),
+                    kind: LibraryNodeKind::Folder,
+                    count: if loaded {
+                        smb::dir_video_count(&item.path)
+                    } else {
+                        0
+                    },
+                    loaded,
+                });
+            } else if let Some(film) = films.iter().find(|film| film.id == item.path) {
+                entries.push(LibraryEntry::Film(film));
+            }
+        }
+    }
+
+    fn smb_entries(&self) -> Vec<LibraryEntry> {
+        let mut entries = Vec::new();
+        if self.smb_path.is_empty() {
+            let roots: Vec<smb::SmbRoot> = smb::roots()
+                .into_iter()
+                .filter(|root| {
+                    self.smb_share
+                        .as_deref()
+                        .is_none_or(|selected| root.label == selected)
+                })
+                .collect();
+            if roots.is_empty() {
+                if matches!(smb::status(), smb::SmbStatus::Scanning) {
+                    entries.push(LibraryEntry::BiliStatus {
+                        text: "正在连接 SMB 共享并列出目录…".to_owned(),
+                        retry: false,
+                    });
+                }
+                return entries;
+            }
+            for root in roots {
+                match smb::listing(&root.path) {
+                    Some(listing) => self.append_smb_listing_entries(&mut entries, &listing),
+                    None => entries.push(LibraryEntry::BiliStatus {
+                        text: "正在加载文件夹…".to_owned(),
+                        retry: false,
+                    }),
+                }
+            }
+        } else if let Some(current) = self.smb_path.last() {
+            match smb::listing(current) {
+                Some(listing) => self.append_smb_listing_entries(&mut entries, &listing),
+                None => entries.push(LibraryEntry::BiliStatus {
+                    text: "正在加载文件夹…".to_owned(),
+                    retry: false,
+                }),
+            }
+        }
+        entries
+    }
+
+    /// 当前 SMB 浏览位置是否尚未加载完成（用于显示加载中文案）。
+    pub fn smb_current_unloaded(&self) -> bool {
+        if !self.smb_browsing() {
+            return false;
+        }
+        match self.smb_path.last() {
+            Some(current) => !smb::dir_loaded(current) && smb::dir_error(current).is_none(),
+            None => {
+                smb::roots().is_empty()
+                    && !matches!(
+                        smb::status(),
+                        smb::SmbStatus::Unconfigured | smb::SmbStatus::Failed { .. }
+                    )
+            }
+        }
+    }
+
+    /// 是否处于跨来源的全局播放记录页。
+    pub fn global_history_mode(&self) -> bool {
+        self.category == LibraryCategory::History
     }
 
     /// 打开 Overlay：清空搜索词与滚动、聚焦第一行。
@@ -1448,16 +1562,20 @@ impl LibraryOverlay {
         self.reveal = false;
         self.jellyfin_path.clear();
         self.smb_share = None;
+        self.smb_path.clear();
         self.search_submitted = false;
-        if plugin::active() == plugin::SourceId::Bilibili {
-            self.bili.reset_for_open(category);
-        } else if matches!(
-            plugin::active(),
-            plugin::SourceId::Douyin | plugin::SourceId::DouyinJingxuan
-        ) {
-            self.douyin.reset_for_open(category);
-        } else if plugin::active() == plugin::SourceId::Hongguo {
-            self.hongguo.reset_for_open();
+        // 全局播放记录独立于各平台浏览状态，不重置平台自己的历史 / 标签页。
+        if category != LibraryCategory::History {
+            if plugin::active() == plugin::SourceId::Bilibili {
+                self.bili.reset_for_open(category);
+            } else if matches!(
+                plugin::active(),
+                plugin::SourceId::Douyin | plugin::SourceId::DouyinJingxuan
+            ) {
+                self.douyin.reset_for_open(category);
+            } else if plugin::active() == plugin::SourceId::Hongguo {
+                self.hongguo.reset_for_open();
+            }
         }
     }
 
@@ -1471,6 +1589,7 @@ impl LibraryOverlay {
         self.reveal = false;
         self.jellyfin_path.clear();
         self.smb_share = None;
+        self.smb_path.clear();
         self.bili.back_to_categories();
         self.douyin.cancel_loading();
         self.hongguo.cancel_loading();
@@ -1499,7 +1618,8 @@ impl LibraryOverlay {
 
     /// 当前来源是否已有可供浏览的媒体服务器分类树（不随搜索词变化）。
     pub fn has_server_tree(&self) -> bool {
-        plugin::active().server_kind().is_some()
+        !self.global_history_mode()
+            && plugin::active().server_kind().is_some()
             && active_server_tree().is_some_and(|tree| !tree.is_empty())
     }
 
@@ -1532,6 +1652,7 @@ impl LibraryOverlay {
             return false;
         }
         (self.has_server_tree() && !self.jellyfin_path.is_empty())
+            || (self.smb_browsing() && !self.smb_path.is_empty())
             || (self.bili_mode() && self.bili.selected_category.is_some())
     }
 
@@ -1542,6 +1663,8 @@ impl LibraryOverlay {
         }
         if self.has_server_tree() && !self.jellyfin_path.is_empty() {
             self.jellyfin_path.pop();
+        } else if self.smb_browsing() && !self.smb_path.is_empty() {
+            self.smb_path.pop();
         } else if self.bili_mode() && self.bili.selected_category.is_some() {
             self.bili.back_to_categories();
         } else {
@@ -1610,15 +1733,18 @@ impl LibraryOverlay {
 
     /// 当前是否处于媒体服务器（Jellyfin / Emby）媒体库/文件夹浏览（未输入搜索词且已有媒体树）。
     pub fn jellyfin_browsing(&self) -> bool {
-        if !self.query.trim().is_empty() || plugin::active().server_kind().is_none() {
+        if self.global_history_mode()
+            || !self.query.trim().is_empty()
+            || plugin::active().server_kind().is_none()
+        {
             return false;
         }
         active_server_tree().is_some_and(|tree| !tree.is_empty())
     }
 
-    /// 当前来源是否为 Bilibili 插件。
+    /// 当前来源是否为 Bilibili 插件（全局播放记录页不进入平台浏览模式）。
     pub fn bili_mode(&self) -> bool {
-        plugin::active() == plugin::SourceId::Bilibili
+        !self.global_history_mode() && plugin::active() == plugin::SourceId::Bilibili
     }
 
     /// 当前是否处于 Bilibili 全站搜索结果视图。
@@ -1776,9 +1902,9 @@ impl LibraryOverlay {
         }
     }
 
-    /// 当前来源是否为红果短剧插件。
+    /// 当前来源是否为红果短剧插件（全局播放记录页不进入平台浏览模式）。
     pub fn hongguo_mode(&self) -> bool {
-        plugin::active() == plugin::SourceId::Hongguo
+        !self.global_history_mode() && plugin::active() == plugin::SourceId::Hongguo
     }
 
     pub fn set_hongguo_channel(&mut self, index: usize) {
@@ -1876,17 +2002,18 @@ impl LibraryOverlay {
         Some(format!("{} · {count} 部{suffix}", self.hongguo.channel()))
     }
 
-    /// 当前来源是否为抖音插件（含抖音精选）。
+    /// 当前来源是否为抖音插件（含抖音精选；全局播放记录页不进入平台浏览模式）。
     pub fn douyin_mode(&self) -> bool {
-        matches!(
-            plugin::active(),
-            plugin::SourceId::Douyin | plugin::SourceId::DouyinJingxuan
-        )
+        !self.global_history_mode()
+            && matches!(
+                plugin::active(),
+                plugin::SourceId::Douyin | plugin::SourceId::DouyinJingxuan
+            )
     }
 
     /// 当前来源是否为抖音精选插件。
     pub fn douyin_jingxuan_mode(&self) -> bool {
-        plugin::active() == plugin::SourceId::DouyinJingxuan
+        !self.global_history_mode() && plugin::active() == plugin::SourceId::DouyinJingxuan
     }
 
     /// 当前是否处于抖音全站搜索结果视图。
@@ -2022,6 +2149,9 @@ impl LibraryOverlay {
 
     /// 当前列表行：Jellyfin 浏览模式展示当前文件夹的子节点，其余模式展示搜索结果。
     pub fn entries(&self) -> Vec<LibraryEntry> {
+        if self.global_history_mode() {
+            return self.results().into_iter().map(LibraryEntry::Film).collect();
+        }
         if self.bili_mode() {
             return self.bili_entries();
         }
@@ -2057,11 +2187,31 @@ impl LibraryOverlay {
             }
             return entries;
         }
+        if self.smb_browsing() {
+            let entries = self.smb_entries();
+            if entries.is_empty() && smb::roots().is_empty() && film::using_real_library() {
+                return self.results().into_iter().map(LibraryEntry::Film).collect();
+            }
+            return entries;
+        }
         self.results().into_iter().map(LibraryEntry::Film).collect()
     }
 
     /// 当前文件夹/根的面包屑：第一项是根「我的媒体」，随后每项附带对应路径。
     pub fn breadcrumb(&self) -> Vec<(Vec<String>, String)> {
+        if self.smb_browsing() {
+            let mut path: Vec<(Vec<String>, String)> = vec![(Vec::new(), "SMB 共享".to_owned())];
+            let mut ids: Vec<String> = Vec::new();
+            for id in &self.smb_path {
+                ids.push(id.clone());
+                let name = std::path::Path::new(id)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| id.clone());
+                path.push((ids.clone(), name));
+            }
+            return path;
+        }
         let mut path: Vec<(Vec<String>, String)> = vec![(Vec::new(), "我的媒体".to_owned())];
         let Some(tree) = active_server_tree() else {
             return path;
@@ -2095,6 +2245,12 @@ impl LibraryOverlay {
 
     /// Jellyfin 浏览时题头右侧摘要：完全加载时 `N 项 · M 部影片`，按需加载时显示加载状态。
     pub fn browse_summary(&self) -> Option<String> {
+        if self.smb_browsing() {
+            if self.smb_current_unloaded() {
+                return Some("正在加载…".to_owned());
+            }
+            return Some(format!("{} 项 · 按需加载", self.smb_entries().len()));
+        }
         if !self.jellyfin_browsing() {
             return None;
         }
@@ -2121,19 +2277,30 @@ impl LibraryOverlay {
 
     /// 进入某个文件夹/剧集/合集。
     pub fn navigate_into(&mut self, id: String) {
-        self.jellyfin_path.push(id);
+        if self.smb_mode() {
+            self.smb_path.push(id);
+        } else {
+            self.jellyfin_path.push(id);
+        }
         self.query.clear();
         self.selected = 0;
         self.scroll = 0.0;
         self.reveal = false;
     }
 
-    /// 跳到面包屑指定路径（空路径回到媒体库根）。
+    /// 跳到面包屑指定路径（空路径回到媒体库根 / SMB 顶层）。
     pub fn set_path(&mut self, path: Vec<String>) {
-        if self.jellyfin_path == path && self.query.is_empty() {
-            return;
+        if self.smb_mode() {
+            if self.smb_path == path && self.query.is_empty() {
+                return;
+            }
+            self.smb_path = path;
+        } else {
+            if self.jellyfin_path == path && self.query.is_empty() {
+                return;
+            }
+            self.jellyfin_path = path;
         }
-        self.jellyfin_path = path;
         self.query.clear();
         self.selected = 0;
         self.scroll = 0.0;
@@ -2142,6 +2309,10 @@ impl LibraryOverlay {
 
     /// 当前分类 / 搜索命中的题头计数文案（参考稿：`N / 24 · 本机片库`）。
     pub fn count_label(&self, shown: usize) -> String {
+        if self.global_history_mode() {
+            let total = super::history::count();
+            return format!("{shown} / {total} · 全部播放记录");
+        }
         let source = plugin::active();
         let label = if source.is_local() && film::using_remote_library() {
             "网络串流"

@@ -3,8 +3,9 @@
 //! 密码独立保存在 `credentials.json` 的 `smb:<share-id>` 槽位（0600），
 //! `state.json` 只保存名称、主机、共享名、子目录与用户名。
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,24 +28,35 @@ pub struct SmbShare {
 }
 
 impl SmbShare {
-    /// 展示名称：用户未命名时使用 `host/share`。
+    /// 展示名称：用户未命名时使用 `host/share`；共享名留空（自动发现）时只显示 host。
     pub fn display_name(&self) -> String {
         let name = self.name.trim();
         if !name.is_empty() {
             return name.to_owned();
         }
-        format!("{}/{}", self.host.trim(), self.share.trim())
+        let host = self.host.trim().trim_matches('/');
+        let share = self.share.trim().trim_matches('/');
+        if share.is_empty() {
+            host.to_owned()
+        } else {
+            format!("{host}/{share}")
+        }
     }
 
-    /// 列表里的地址摘要：`host/share[/subpath]`。
+    /// 列表里的地址摘要：`host/share[/subpath]`；共享名留空时显示 `host/*[/subpath]`。
     pub fn endpoint(&self) -> String {
-        let mut out = format!(
-            "{}/{}",
-            self.host.trim().trim_matches('/'),
-            self.share.trim().trim_matches('/')
-        );
+        let host = self.host.trim().trim_matches('/');
+        let share = self.share.trim().trim_matches('/');
         let path = self.path.trim().trim_matches('/');
+        let mut out = if share.is_empty() {
+            host.to_owned()
+        } else {
+            format!("{host}/{share}")
+        };
         if !path.is_empty() {
+            if share.is_empty() {
+                out.push_str("/*");
+            }
             out.push('/');
             out.push_str(path);
         }
@@ -68,9 +80,7 @@ impl SmbShare {
             return Err("主机地址不能包含空格、斜杠或反斜杠".to_owned());
         }
         let share = self.share.trim().trim_matches('/');
-        if share.is_empty() {
-            return Err("请填写共享名（SMB 共享文件夹名称）".to_owned());
-        }
+        // 共享名允许留空：扫描时自动发现主机上的共享文件夹（如 Windows 的 D$）。
         if share
             .chars()
             .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
@@ -80,7 +90,11 @@ impl SmbShare {
         let path = normalize_subpath(&self.path)?;
         let name = self.name.trim();
         let name = if name.is_empty() {
-            format!("{host}/{share}")
+            if share.is_empty() {
+                host.to_owned()
+            } else {
+                format!("{host}/{share}")
+            }
         } else {
             name.to_owned()
         };
@@ -161,8 +175,222 @@ pub enum SmbStatus {
     },
 }
 
+/// 一个已连接的 SMB 根目录（共享名留空时会展开为多个根）及其展示标签。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmbRoot {
+    pub label: String,
+    pub path: String,
+}
+
+/// SMB 目录中的一个条目：文件夹或视频文件（文件路径即影片 id）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmbEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+/// 单个 SMB 文件夹的按需加载状态。
+#[derive(Clone, Debug, Default)]
+pub struct SmbListing {
+    pub entries: Vec<SmbEntry>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SmbBrowse {
+    roots: Vec<SmbRoot>,
+    listings: HashMap<String, SmbListing>,
+}
+
+fn browse() -> &'static RwLock<SmbBrowse> {
+    static BROWSE: OnceLock<RwLock<SmbBrowse>> = OnceLock::new();
+    BROWSE.get_or_init(|| RwLock::new(SmbBrowse::default()))
+}
+
+/// 安装一次 SMB 连接得到的根目录及其顶层列表；旧的目录缓存全部丢弃。
+pub fn install_browse(roots: Vec<SmbRoot>, listings: Vec<(String, Vec<SmbEntry>)>) {
+    let mut map = HashMap::new();
+    for (path, entries) in listings {
+        map.insert(
+            path,
+            SmbListing {
+                entries,
+                loaded: true,
+                loading: false,
+                error: None,
+            },
+        );
+    }
+    if let Ok(mut guard) = browse().write() {
+        *guard = SmbBrowse {
+            roots,
+            listings: map,
+        };
+    }
+}
+
+/// 清空 SMB 浏览缓存（重新连接 / 删除共享时使用）。
+pub fn clear_browse() {
+    if let Ok(mut guard) = browse().write() {
+        guard.roots.clear();
+        guard.listings.clear();
+    }
+}
+
+pub fn roots() -> Vec<SmbRoot> {
+    browse()
+        .read()
+        .map(|guard| guard.roots.clone())
+        .unwrap_or_default()
+}
+
+/// 找到包含该绝对路径的 SMB 根（取最长前缀），用于标记影片来源。
+pub fn root_for_path(path: &str) -> Option<SmbRoot> {
+    let path = Path::new(path);
+    let guard = browse().read().ok()?;
+    guard
+        .roots
+        .iter()
+        .filter(|root| path.starts_with(Path::new(&root.path)))
+        .max_by_key(|root| root.path.len())
+        .cloned()
+}
+
+pub fn listing(path: &str) -> Option<SmbListing> {
+    browse()
+        .read()
+        .ok()
+        .and_then(|guard| guard.listings.get(path).cloned())
+}
+
+pub fn dir_loaded(path: &str) -> bool {
+    browse()
+        .read()
+        .ok()
+        .and_then(|guard| guard.listings.get(path).map(|item| item.loaded))
+        .unwrap_or(false)
+}
+
+pub fn dir_loading(path: &str) -> bool {
+    browse()
+        .read()
+        .ok()
+        .and_then(|guard| guard.listings.get(path).map(|item| item.loading))
+        .unwrap_or(false)
+}
+
+pub fn dir_error(path: &str) -> Option<String> {
+    browse()
+        .read()
+        .ok()
+        .and_then(|guard| guard.listings.get(path).and_then(|item| item.error.clone()))
+}
+
+/// 当前目录里已经列出的直接视频文件数（用于文件夹卡片角标）。
+pub fn dir_video_count(path: &str) -> usize {
+    browse()
+        .read()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .listings
+                .get(path)
+                .map(|item| item.entries.iter().filter(|entry| !entry.is_dir).count())
+        })
+        .unwrap_or(0)
+}
+
+/// 开始加载某个文件夹；已加载或正在加载时返回 false。
+pub fn mark_dir_loading(path: &str) -> bool {
+    let Ok(mut guard) = browse().write() else {
+        return false;
+    };
+    if let Some(existing) = guard.listings.get(path) {
+        if existing.loaded || existing.loading {
+            return false;
+        }
+    }
+    guard.listings.insert(
+        path.to_owned(),
+        SmbListing {
+            entries: Vec::new(),
+            loaded: false,
+            loading: true,
+            error: None,
+        },
+    );
+    true
+}
+
+pub fn finish_dir_loading(path: &str, entries: Vec<SmbEntry>) {
+    if let Ok(mut guard) = browse().write() {
+        guard.listings.insert(
+            path.to_owned(),
+            SmbListing {
+                entries,
+                loaded: true,
+                loading: false,
+                error: None,
+            },
+        );
+    }
+}
+
+pub fn fail_dir_loading(path: &str, error: String) {
+    if let Ok(mut guard) = browse().write() {
+        guard.listings.insert(
+            path.to_owned(),
+            SmbListing {
+                entries: Vec::new(),
+                loaded: false,
+                loading: false,
+                error: Some(error),
+            },
+        );
+    }
+}
+
+/// 清除某个文件夹的失败状态，允许用户点击重试。
+pub fn clear_dir_error(path: &str) -> bool {
+    let Ok(mut guard) = browse().write() else {
+        return false;
+    };
+    if let Some(existing) = guard.listings.get(path) {
+        if existing.error.is_none() {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    guard.listings.remove(path);
+    true
+}
+
+/// 当前浏览目标是否尚未加载（用于显示「正在加载文件夹…」）。
+pub fn is_loading_path(path: Option<&str>) -> bool {
+    let guard = match browse().read() {
+        Ok(guard) => guard,
+        Err(_) => return false,
+    };
+    match path {
+        Some(path) => guard
+            .listings
+            .get(path)
+            .is_some_and(|listing| listing.loading),
+        None => guard
+            .roots
+            .iter()
+            .any(|root| guard.listings.get(&root.path).is_some_and(|l| l.loading)),
+    }
+}
+
 static PREFS: RwLock<SmbPrefs> = RwLock::new(SmbPrefs { shares: Vec::new() });
 static STATUS: RwLock<SmbStatus> = RwLock::new(SmbStatus::Unconfigured);
+/// 进入扫描前的连接状态；停止或取消扫描时尽量恢复已连接状态。
+static PREV_STATUS: RwLock<Option<SmbStatus>> = RwLock::new(None);
 
 pub fn prefs() -> SmbPrefs {
     PREFS.read().map(|g| g.clone()).unwrap_or_default()
@@ -184,6 +412,9 @@ pub fn set_prefs(prefs: SmbPrefs) {
             SmbStatus::Configured
         };
     }
+    if let Ok(mut previous) = PREV_STATUS.write() {
+        *previous = None;
+    }
 }
 
 pub fn status() -> SmbStatus {
@@ -192,6 +423,12 @@ pub fn status() -> SmbStatus {
 
 pub fn mark_scanning() {
     let has_shares = PREFS.read().map(|g| !g.shares.is_empty()).unwrap_or(false);
+    let current = status();
+    if !matches!(current, SmbStatus::Scanning) {
+        if let Ok(mut previous) = PREV_STATUS.write() {
+            *previous = Some(current);
+        }
+    }
     if let Ok(mut status) = STATUS.write() {
         *status = if has_shares {
             SmbStatus::Scanning
@@ -201,7 +438,24 @@ pub fn mark_scanning() {
     }
 }
 
+/// 用户主动停止连接 / 扫描：有已连接状态则恢复，否则回到待扫描。
+pub fn mark_stopped() {
+    let has_shares = PREFS.read().map(|g| !g.shares.is_empty()).unwrap_or(false);
+    let previous = PREV_STATUS.write().ok().and_then(|mut guard| guard.take());
+    let next = match previous {
+        Some(status @ SmbStatus::Ready { .. }) => status,
+        _ if has_shares => SmbStatus::Configured,
+        _ => SmbStatus::Unconfigured,
+    };
+    if let Ok(mut status) = STATUS.write() {
+        *status = next;
+    }
+}
+
 pub fn mark_ready(shares: usize, films: usize, failed: usize) {
+    if let Ok(mut previous) = PREV_STATUS.write() {
+        *previous = None;
+    }
     if let Ok(mut status) = STATUS.write() {
         *status = SmbStatus::Ready {
             shares,
@@ -212,6 +466,9 @@ pub fn mark_ready(shares: usize, films: usize, failed: usize) {
 }
 
 pub fn mark_failed(message: impl Into<String>) {
+    if let Ok(mut previous) = PREV_STATUS.write() {
+        *previous = None;
+    }
     if let Ok(mut status) = STATUS.write() {
         *status = SmbStatus::Failed {
             message: message.into(),
@@ -226,6 +483,9 @@ pub fn reset_runtime() {
     }
     if let Ok(mut status) = STATUS.write() {
         *status = SmbStatus::Unconfigured;
+    }
+    if let Ok(mut previous) = PREV_STATUS.write() {
+        *previous = None;
     }
 }
 
@@ -284,13 +544,21 @@ pub fn display_path(local_path: &str) -> String {
             crate::media::smb::sanitize_share_id(&share.id)
         );
         if let Some(index) = unified.find(&marker) {
+            let rest = &unified[index + marker.len()..];
+            if share_name.is_empty() {
+                // 留空共享名时按自动发现的共享名逐项挂载：`<mount>/<share>/<subpath>/...`。
+                let (discovered, remainder) = rest.split_once('/').unwrap_or((rest, ""));
+                let mut out = format!("smb://{host}/{discovered}/");
+                out.push_str(remainder);
+                return out;
+            }
             let mut out = format!("smb://{host}/{share_name}/");
             let sub = share.path.trim_matches('/');
             if !sub.is_empty() {
                 out.push_str(sub);
                 out.push('/');
             }
-            out.push_str(&unified[index + marker.len()..]);
+            out.push_str(rest);
             return out;
         }
     }
@@ -339,6 +607,24 @@ mod tests {
         assert_eq!(prefs.share("share-1").unwrap().name, "客厅 NAS");
         assert_eq!(prefs.share("share-2").unwrap().name, "192.168.1.20/video");
         assert_eq!(prefs.share("share-2").unwrap().path, "movies");
+    }
+
+    #[test]
+    fn share_name_may_be_empty_for_auto_discovery() {
+        let auto = SmbShare {
+            id: "share-1".to_owned(),
+            name: String::new(),
+            host: "192.168.1.40".to_owned(),
+            share: "  ".to_owned(),
+            path: " movies ".to_owned(),
+            username: String::new(),
+        }
+        .validated()
+        .unwrap();
+        assert_eq!(auto.share, "");
+        assert_eq!(auto.display_name(), "192.168.1.40");
+        assert_eq!(auto.endpoint(), "192.168.1.40/*/movies");
+        assert_eq!(auto.path, "movies");
     }
 
     #[test]

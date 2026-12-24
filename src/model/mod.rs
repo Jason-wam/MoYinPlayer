@@ -8,6 +8,7 @@ pub mod config;
 pub mod danmaku;
 pub mod douyin;
 pub mod film;
+pub mod history;
 pub mod hongguo;
 pub mod jellyfin;
 pub mod library;

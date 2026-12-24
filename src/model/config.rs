@@ -8,7 +8,7 @@
 //! - 读取校验：文件缺失返回默认；损坏、无法读取或版本不受支持时回退默认并带提示；字段越界会被夹取。
 //! - 凭据边界：`credential_slots` 仅保存密钥链条目的非敏感引用名（如 `jellyfin:default`），**不保存密码 / token 明文**。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use super::bilibili::BilibiliPrefs;
 use super::danmaku::DanmakuSettings;
 use super::douyin::DouyinPrefs;
+use super::history::HistoryRecord;
 use super::jellyfin::JellyfinPrefs;
-use super::playback::{Settings, RATES};
+use super::playback::{Settings, RATES, SIDE_MAX_W, SIDE_MIN_W};
 use super::plugin::SourceId;
 use super::smb::SmbPrefs;
 
@@ -57,6 +58,8 @@ pub struct AppConfig {
     pub volume: u8,
     pub muted: bool,
     pub rate_index: usize,
+    /// 右侧「放映队列 / 本片信息」面板宽度（像素）；0 表示默认宽度。
+    pub side_width: f32,
     pub current_film: Option<String>,
     /// 影片 id → 播放位置（秒）。
     pub positions: BTreeMap<String, f64>,
@@ -79,6 +82,8 @@ pub struct AppConfig {
     pub douyin: DouyinPrefs,
     /// 弹幕显示偏好（透明度、字号、按类型屏蔽）。
     pub danmaku: DanmakuSettings,
+    /// 跨来源的全局播放记录（最近播放在前）。
+    pub play_history: Vec<HistoryRecord>,
     /// SMB / 局域网共享配置（多个共享项；密码存独立凭据文件）。
     pub smb: SmbPrefs,
 }
@@ -94,6 +99,7 @@ impl Default for AppConfig {
             volume: 68,
             muted: false,
             rate_index: 0,
+            side_width: 0.0,
             current_film: None,
             positions: BTreeMap::new(),
             favorites: BTreeSet::new(),
@@ -106,6 +112,7 @@ impl Default for AppConfig {
             bilibili: BilibiliPrefs::default(),
             douyin: DouyinPrefs::default(),
             danmaku: DanmakuSettings::default(),
+            play_history: Vec::new(),
             smb: SmbPrefs::default(),
         }
     }
@@ -130,6 +137,11 @@ impl AppConfig {
         }
         self.volume = self.volume.min(100);
         self.rate_index = self.rate_index.min(RATES.len() - 1);
+        self.side_width = if !self.side_width.is_finite() || self.side_width <= 0.0 {
+            0.0
+        } else {
+            self.side_width.clamp(SIDE_MIN_W, SIDE_MAX_W)
+        };
         self.positions
             .retain(|id, pos| !id.trim().is_empty() && pos.is_finite());
         for pos in self.positions.values_mut() {
@@ -162,6 +174,19 @@ impl AppConfig {
         self.bilibili = std::mem::take(&mut self.bilibili).normalized();
         self.douyin = std::mem::take(&mut self.douyin).normalized();
         self.danmaku = self.danmaku.normalized();
+        self.play_history
+            .retain(|record| !record.film_id.trim().is_empty() && record.position.is_finite());
+        for record in &mut self.play_history {
+            record.film_id = record.film_id.trim().to_owned();
+            if record.position < 0.0 {
+                record.position = 0.0;
+            }
+        }
+        self.play_history
+            .sort_by_key(|record| std::cmp::Reverse(record.played_at));
+        let mut seen_history = HashSet::new();
+        self.play_history
+            .retain(|record| seen_history.insert((record.source, record.film_id.clone())));
         self.smb = std::mem::take(&mut self.smb).normalized();
         self
     }

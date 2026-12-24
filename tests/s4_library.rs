@@ -89,6 +89,18 @@ fn library_overlay_model_categories_search_and_selection() {
 
 #[test]
 fn open_library_action_closes_popover_and_resets_focus() {
+    moban_player::model::history::clear();
+    for id in ["night-flight", "forest-signal"] {
+        let film = moban_player::model::film::FILMS
+            .iter()
+            .find(|film| film.id == id)
+            .unwrap();
+        moban_player::model::history::record_start(
+            film,
+            moban_player::model::plugin::SourceId::Local,
+            10.0,
+        );
+    }
     let mut state = PlaybackState::default();
     state.apply(PlaybackAction::TogglePopover(Popover::Settings), 1.0);
     assert_eq!(state.popover, Some(Popover::Settings));
@@ -131,6 +143,7 @@ fn open_library_action_closes_popover_and_resets_focus() {
     state.apply(PlaybackAction::CloseLibrary, 2.1);
     assert!(!state.library.open);
     assert!(state.library.query.is_empty());
+    moban_player::model::history::clear();
 }
 
 #[test]
@@ -388,6 +401,7 @@ fn grid_columns_follow_window_width() {
 
 #[test]
 fn wide_browser_sidebar_switches_categories_and_keeps_detail_in_sync() {
+    moban_player::model::history::clear();
     let mut h = Harness::new();
     h.open_library_all_from_nav();
     assert_eq!(h.state.library.category, LibraryCategory::All);
@@ -423,15 +437,20 @@ fn wide_browser_sidebar_switches_categories_and_keeps_detail_in_sync() {
     assert!(has_text(&texts, "SALT FLAT"));
     assert!(has_contains(&texts, "2021 · 沈遥 · 剧情 / 公路 · 4K"));
 
-    // 播放记录：7 部有进度的影片
+    // 播放记录：跨来源全局记录（当前没有播放过影片）
     let history = h.overlay_text_center(|t| t == "播放记录");
     h.click(history);
     assert_eq!(h.state.library.category, LibraryCategory::History);
     let texts = h.overlay_texts();
-    assert!(has_text(&texts, "7 / 24 · 本机片库"));
+    assert!(has_text(&texts, "0 / 0 · 全部播放记录"));
+    assert!(has_text(
+        &texts,
+        "还没有播放记录，播放任意影片后会出现在这里。"
+    ));
+    assert!(has_text(&texts, "全部来源 · 播放记录"));
     assert!(
-        !has_text(&texts, "风切变"),
-        "风切变进度为 0，不在播放记录里"
+        !has_text(&texts, "雾港"),
+        "全局播放记录不应混入未播放过的影片"
     );
 
     // 正在放映与全部影片

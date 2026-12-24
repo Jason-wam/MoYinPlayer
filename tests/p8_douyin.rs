@@ -635,10 +635,15 @@ fn douyin_overlay_switches_tabs_and_search_placeholder() {
     let mut state = PlaybackState::default();
     state.apply(
         PlaybackAction::OpenLibrary {
-            category: LibraryCategory::History,
-            title: "播放记录",
+            category: LibraryCategory::All,
+            title: "全部影片",
         },
         1.0,
+    );
+    // 平台自己的历史在抖音浏览页签内；左栏「播放记录」是独立的全局记录。
+    state.apply(
+        PlaybackAction::SetDouyinTab(moban_player::model::library::DouyinTab::History),
+        1.1,
     );
     assert_eq!(
         state.library.douyin.tab,

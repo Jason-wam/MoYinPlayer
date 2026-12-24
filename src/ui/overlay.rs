@@ -280,7 +280,7 @@ fn draw_compact(v: &mut View, screen: Rect) {
     p.rect_filled(screen, 0.0, theme::rgba(4, 8, 11, 184));
 
     let entries = v.state.library.entries();
-    let browsing = v.state.library.jellyfin_browsing();
+    let browsing = v.state.library.jellyfin_browsing() || v.state.library.smb_browsing();
     let m = metrics(&p, screen, entries.len());
     let panel = m.panel;
 
@@ -369,8 +369,8 @@ fn draw_compact(v: &mut View, screen: Rect) {
         .text_color(theme::INK)
         .hint_text(
             egui::RichText::new(library_search_placeholder(&v.state.library))
-            .font(theme::regular(16.0))
-            .color(theme::INK_4),
+                .font(theme::regular(16.0))
+                .color(theme::INK_4),
         )
         .desired_width(search_rect.width())
         .min_size(search_rect.size())
@@ -531,8 +531,24 @@ fn draw_compact(v: &mut View, screen: Rect) {
     let clip = m.list;
     let lp = p.with_clip_rect(clip);
     if entries.is_empty() {
-        let empty = if browsing && v.state.library.jellyfin_current_unloaded() {
+        let empty = if v.state.library.global_history_mode() {
+            if v.state.library.query.trim().is_empty() {
+                "还没有播放记录，播放任意影片后会出现在这里。"
+            } else {
+                "没有找到匹配的播放记录。"
+            }
+        } else if browsing
+            && (v.state.library.jellyfin_current_unloaded()
+                || v.state.library.smb_current_unloaded())
+        {
             "正在加载文件夹…"
+        } else if plugin::active().is_local() && v.state.local_scanning {
+            "正在扫描本地文件夹，请稍候…"
+        } else if plugin::active().is_local()
+            && v.state.local_dirs.is_empty()
+            && v.state.library.query.trim().is_empty()
+        {
+            "还没有设置本地目录，请在「片库来源」中设置目录。"
         } else {
             empty_text_for(browsing)
         };
@@ -720,9 +736,10 @@ fn draw_compact(v: &mut View, screen: Rect) {
                         Pos2::new(text_right - side_w, side_top),
                         Vec2::new(side_w, line_h),
                     );
-                    // 仅 B 站浏览/历史条目展示“看到 mm:ss”；本机与 Jellyfin 仍显示评分。
+                    // 历史与在线浏览条目展示“看到 mm:ss”；全局播放记录对所有来源都展示。
                     let show_progress = (v.state.library.bili_mode()
-                        || v.state.library.douyin_mode())
+                        || v.state.library.douyin_mode()
+                        || v.state.library.global_history_mode())
                         && film.progress > 0;
                     let top_text = if show_progress {
                         format!("看到 {}", format_duration(film.progress))
@@ -1116,7 +1133,7 @@ fn draw_wide(v: &mut View, screen: Rect, m: WideMetrics) {
     draw_sidebar(v, &m);
 
     let entries = v.state.library.entries();
-    let browsing = v.state.library.jellyfin_browsing();
+    let browsing = v.state.library.jellyfin_browsing() || v.state.library.smb_browsing();
     draw_wide_header(v, &m, entries.len(), browsing);
     draw_wide_grid(v, &m, &entries, browsing);
     draw_wide_detail(v, &m, &entries);
@@ -1315,7 +1332,7 @@ fn draw_nav_row(
         .unwrap_or(0.0);
     let label_left = rect.left() + indent + 24.0;
     let label_w =
-        (rect.right() - 8.0 - label_left - if count.is_some() { count_w + 8.0 } else { 0.0 })
+        (rect.right() - 10.0 - label_left - if count.is_some() { count_w + 8.0 } else { 0.0 })
             .max(20.0);
     let color = if active {
         theme::ACCENT_2
@@ -1335,9 +1352,13 @@ fn draw_nav_row(
         color,
     );
     if let Some(text) = count {
+        let count_rect = Rect::from_min_max(
+            rect.min,
+            Pos2::new((rect.right() - 10.0).max(rect.left()), rect.max.y),
+        );
         draw::galley_in(
             &p,
-            rect,
+            count_rect,
             draw::layout(&p, text, theme::mono(10.0), theme::INK_4, 0.0),
             theme::INK_4,
             HAlign::Right,
@@ -1365,7 +1386,9 @@ fn draw_sidebar(v: &mut View, m: &WideMetrics) {
     );
     let inner = m.sidebar.shrink2(Vec2::new(10.0, 12.0));
     let jingxuan_mode = v.state.library.douyin_jingxuan_mode();
-    let caption = if v.state.library.bili_mode() {
+    let caption = if v.state.library.global_history_mode() {
+        "播放记录"
+    } else if v.state.library.bili_mode() {
         "B 站浏览"
     } else if jingxuan_mode {
         "抖音精选"
@@ -1767,18 +1790,32 @@ fn draw_wide_header(v: &mut View, m: &WideMetrics, shown: usize, browsing: bool)
             if x + w > right {
                 break;
             }
-            let rect = Rect::from_min_size(Pos2::new(x, row.top() + 1.0), Vec2::new(w, row.height() - 2.0));
+            let rect = Rect::from_min_size(
+                Pos2::new(x, row.top() + 1.0),
+                Vec2::new(w, row.height() - 2.0),
+            );
             let (hover, clicked) = v.click(("library-hongguo-channel-wide", i), rect);
             if clicked {
                 v.push(PlaybackAction::SetHongguoChannel(i));
             }
-            let base = if active { theme::ACCENT_2 } else { theme::INK_3 };
-            let color = if active { base } else { draw::mix(base, theme::INK, hover) };
+            let base = if active {
+                theme::ACCENT_2
+            } else {
+                theme::INK_3
+            };
+            let color = if active {
+                base
+            } else {
+                draw::mix(base, theme::INK, hover)
+            };
             let p = v.painter();
             draw::galley_in(&p, rect, label_g, color, HAlign::Center);
             if active {
                 p.rect_filled(
-                    Rect::from_min_size(Pos2::new(x + 1.0, rect.bottom() - 2.0), Vec2::new(w - 4.0, 2.0)),
+                    Rect::from_min_size(
+                        Pos2::new(x + 1.0, rect.bottom() - 2.0),
+                        Vec2::new(w - 4.0, 2.0),
+                    ),
                     CornerRadius::same(1),
                     theme::ACCENT,
                 );
@@ -1872,8 +1909,24 @@ fn draw_wide_grid(v: &mut View, m: &WideMetrics, entries: &[LibraryEntry], brows
         .min(entries.len().saturating_sub(1));
 
     if entries.is_empty() {
-        let empty = if browsing && v.state.library.jellyfin_current_unloaded() {
+        let empty = if v.state.library.global_history_mode() {
+            if v.state.library.query.trim().is_empty() {
+                "还没有播放记录，播放任意影片后会出现在这里。"
+            } else {
+                "没有找到匹配的播放记录。"
+            }
+        } else if browsing
+            && (v.state.library.jellyfin_current_unloaded()
+                || v.state.library.smb_current_unloaded())
+        {
             "正在加载文件夹…"
+        } else if plugin::active().is_local() && v.state.local_scanning {
+            "正在扫描本地文件夹，请稍候…"
+        } else if plugin::active().is_local()
+            && v.state.local_dirs.is_empty()
+            && v.state.library.query.trim().is_empty()
+        {
+            "还没有设置本地目录，请在「片库来源」中设置目录。"
         } else {
             empty_text_for(browsing)
         };
@@ -1890,7 +1943,7 @@ fn draw_wide_grid(v: &mut View, m: &WideMetrics, entries: &[LibraryEntry], brows
     }
 
     let normal = normal_entry_count(entries);
-    let show_progress_pill = bili_mode || douyin_mode;
+    let show_progress_pill = bili_mode || douyin_mode || v.state.library.global_history_mode();
     let old_clip = v.ui.clip_rect();
     v.ui.set_clip_rect(old_clip.intersect(clip));
     for (i, entry) in entries.iter().enumerate() {
@@ -2412,7 +2465,9 @@ fn draw_wide_detail(v: &mut View, m: &WideMetrics, entries: &[LibraryEntry]) {
             p.galley(Pos2::new(inner.left(), y), meta.clone(), theme::INK_3);
             y += meta.size().y + 10.0;
 
-            let bili_or_douyin = v.state.library.bili_mode() || v.state.library.douyin_mode();
+            let bili_or_douyin = v.state.library.bili_mode()
+                || v.state.library.douyin_mode()
+                || v.state.library.global_history_mode();
             let show_progress = bili_or_douyin && film.progress > 0;
             let top_text = if show_progress {
                 format!("看到 {}", format_duration(film.progress))
@@ -2787,7 +2842,9 @@ fn draw_wide_footer(v: &mut View, m: &WideMetrics, _browsing: bool) {
 }
 
 fn library_search_placeholder(library: &crate::model::library::LibraryOverlay) -> &'static str {
-    if library.bili_mode() {
+    if library.global_history_mode() {
+        "搜索播放记录"
+    } else if library.bili_mode() {
         SEARCH_PLACEHOLDER_BILI
     } else if library.douyin_mode() {
         SEARCH_PLACEHOLDER_DOUYIN
@@ -3003,13 +3060,24 @@ fn draw_hongguo_header(v: &mut View, area: Rect, shown: usize) {
         if clicked {
             v.push(PlaybackAction::SetHongguoChannel(i));
         }
-        let base = if active { theme::ACCENT_2 } else { theme::INK_3 };
-        let color = if active { base } else { draw::mix(base, theme::INK, hover) };
+        let base = if active {
+            theme::ACCENT_2
+        } else {
+            theme::INK_3
+        };
+        let color = if active {
+            base
+        } else {
+            draw::mix(base, theme::INK, hover)
+        };
         let p = v.painter();
         draw::galley_in(&p, rect, label_g, color, HAlign::Center);
         if active {
             p.rect_filled(
-                Rect::from_min_size(Pos2::new(x + 1.0, strip.bottom() - 2.0), Vec2::new(text_w, 2.0)),
+                Rect::from_min_size(
+                    Pos2::new(x + 1.0, strip.bottom() - 2.0),
+                    Vec2::new(text_w, 2.0),
+                ),
                 CornerRadius::same(1),
                 theme::ACCENT,
             );
@@ -3233,7 +3301,9 @@ fn draw_bili_header(v: &mut View, area: Rect, shown: usize) {
 
 fn foot_right_text(library: &crate::model::library::LibraryOverlay) -> String {
     let source = plugin::active();
-    if library.bili_mode() {
+    if library.global_history_mode() {
+        "全部来源 · 播放记录".to_owned()
+    } else if library.bili_mode() {
         "Bilibili · 按需加载".to_owned()
     } else if library.douyin_mode() {
         "抖音 · 按需加载".to_owned()

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::config::{AppConfig, CONFIG_VERSION};
 use super::danmaku::{DanmakuKind, DanmakuState};
 use super::film::{self, chapter_at, format_clock, Chapter, Film, AUDIO_PLACEHOLDER};
+use super::history;
 use super::jellyfin::{self, JellyfinStatus};
 use super::library::{
     BiliBrowse, BiliTab, DouyinBrowse, DouyinTab, LibraryCategory, LibraryEntry, LibraryOverlay,
@@ -589,7 +590,7 @@ impl SmbField {
         match self {
             Self::Name => "客厅 NAS（可选）",
             Self::Host => "192.168.1.20 或 nas.local",
-            Self::Share => "video",
+            Self::Share => "留空自动发现，或填 D$",
             Self::Path => "movies（可选）",
             Self::Username => "留空为访客",
             Self::Password => "SMB 密码（可选）",
@@ -816,6 +817,8 @@ pub enum PlaybackAction {
     SetPageScroll(f32),
     /// 单栏折叠布局里队列列表的滚动偏移（像素）。
     SetQueueScroll(f32),
+    /// 调整右侧「放映队列 / 本片信息」面板宽度（像素）。
+    SetSideWidth(f32),
     /// 打开 / 关闭「片库插件」管理面板。
     OpenPluginPanel,
     ClosePluginPanel,
@@ -875,6 +878,8 @@ pub enum PlaybackAction {
     DeleteSmbShare(String),
     /// 重新连接已配置的 SMB 共享并扫描。
     RescanSmbShares,
+    /// 停止正在进行的 SMB 连接与扫描。
+    CancelSmbScan,
     /// 提交 SMB 共享表单（校验并写入运行时配置，由应用层保存凭据并发起扫描）。
     SubmitSmbShare,
     /// 关闭本地片库目录配置对话框。
@@ -935,6 +940,8 @@ pub struct PlaybackState {
     pub page_scroll: f32,
     /// 窄屏队列列表（限高 420）的滚动偏移。
     pub queue_scroll: f32,
+    /// 右侧面板宽度（像素）；0 表示使用默认宽度。
+    pub side_width: f32,
     /// 请求下一次绘制时将放映队列滚动到当前播放条目（切换/开始播放时置位）。
     pub queue_reveal: bool,
     /// 显式放映队列（按影片 id 顺序；用于 Bilibili / 抖音分类、搜索、合集等无目录来源）。
@@ -959,12 +966,17 @@ pub struct PlaybackState {
     pub smb_dialog: Option<SmbDialog>,
     /// 本地片库扫描目录（持久化到 config.local_dirs）。
     pub local_dirs: Vec<String>,
+    /// 本地片库是否正在后台扫描（用于空片库时显示加载提示）。
+    pub local_scanning: bool,
     /// 本地片库目录配置对话框（模态，叠加在插件面板之上）。
     pub local_dialog: Option<LocalDialog>,
     pub toast: Option<Toast>,
 }
 
 pub const RATES: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 0.75];
+/// 右侧面板可调宽度范围（像素）；0 表示自动使用当前布局的默认宽度。
+pub const SIDE_MIN_W: f32 = 240.0;
+pub const SIDE_MAX_W: f32 = 520.0;
 pub const AUDIO_TRACKS: [&str; 2] = ["DTS-HD MA 5.1 · 原声", "AAC 2.0 · 导演评论"];
 pub const SUBTITLE_TRACKS: [&str; 2] = ["外挂字幕 · 简体中文", "关闭字幕"];
 
@@ -1006,6 +1018,7 @@ impl Default for PlaybackState {
             library: LibraryOverlay::default(),
             page_scroll: 0.0,
             queue_scroll: 0.0,
+            side_width: 0.0,
             queue_reveal: false,
             queue_ids: None,
             queue_feed: None,
@@ -1018,6 +1031,7 @@ impl Default for PlaybackState {
             douyin_dialog: None,
             smb_dialog: None,
             local_dirs: Vec::new(),
+            local_scanning: false,
             local_dialog: None,
             toast: None,
         }
@@ -1029,6 +1043,7 @@ impl PlaybackState {
     /// 本地插件的 `active_source` 必须已启用，否则回退本地片库。
     pub fn from_config(cfg: &AppConfig) -> Self {
         plugin::restore(cfg.active_source, cfg.enabled);
+        history::restore(cfg.play_history.clone());
         let mut state = Self::default();
         state.apply_saved(cfg);
         state
@@ -1042,6 +1057,7 @@ impl PlaybackState {
         self.muted = cfg.muted;
         self.rate_index = cfg.rate_index.min(RATES.len() - 1);
         self.local_dirs = cfg.local_directories();
+        self.side_width = cfg.side_width;
         let films = film::library();
         if films.is_empty() {
             return;
@@ -1079,6 +1095,10 @@ impl PlaybackState {
     pub fn capture_config(&self) -> AppConfig {
         let pcfg = plugin::config();
         let films = film::library();
+        if let Some(current) = films.get(self.current) {
+            // 仅更新已写入全局播放记录的影片进度，不把未播放过的影片加进记录。
+            history::update_position(current.id, pcfg.active, self.position);
+        }
         let mut positions = std::collections::BTreeMap::new();
         let mut favorites = std::collections::BTreeSet::new();
         let mut bookmarks = std::collections::BTreeMap::new();
@@ -1117,12 +1137,14 @@ impl PlaybackState {
             bookmarks,
             recent_scan_dir: None,
             local_dirs: self.local_dirs.clone(),
+            side_width: self.side_width,
             credential_slots: std::collections::BTreeMap::new(),
             jellyfin: jellyfin::prefs(),
             emby: jellyfin::prefs_for(ServerKind::Emby),
             bilibili: crate::model::bilibili::prefs(),
             douyin: crate::model::douyin::prefs(),
             danmaku: self.danmaku.settings,
+            play_history: history::records(),
             smb: crate::model::smb::prefs(),
         }
     }
@@ -1132,6 +1154,12 @@ impl PlaybackState {
         if films.is_empty() {
             if film::active_source() == SourceId::Hongguo {
                 return &film::EMPTY_FILM;
+            }
+            if film::active_source() == SourceId::Local {
+                return &film::LOCAL_EMPTY_FILM;
+            }
+            if film::active_source() == SourceId::Smb {
+                return &film::SMB_EMPTY_FILM;
             }
             return &film::FILMS[0];
         }
@@ -1327,7 +1355,16 @@ impl PlaybackState {
         self.sync_position();
     }
 
+    /// 把当前播放中的影片写入跨来源全局播放记录。
+    fn record_play_start(&self) {
+        history::record_start(self.film(), plugin::active(), self.position);
+    }
+
     pub fn toggle_play(&mut self) {
+        if film::library().is_empty() {
+            self.playing = false;
+            return;
+        }
         let was_playing = self.playing;
         // 已播到结尾时再按播放，从头开始。
         if !self.playing && self.position >= self.duration() - 0.5 {
@@ -1336,6 +1373,7 @@ impl PlaybackState {
         self.playing = !self.playing;
         if self.playing && !was_playing {
             self.queue_reveal = true;
+            self.record_play_start();
         }
         self.sync_position();
     }
@@ -1362,6 +1400,9 @@ impl PlaybackState {
             self.position = 0.0;
         }
         self.playing = autoplay;
+        if autoplay {
+            self.record_play_start();
+        }
         self.sync_position();
     }
 
@@ -1403,6 +1444,11 @@ impl PlaybackState {
             }
         }
         self.ensure_runtime_capacity();
+    }
+
+    /// 把按需加载回来的影片追加进指定来源的片库，并扩展播放进度等 per-film 数组。
+    pub fn extend_source_library(&mut self, source: SourceId, films: &[Film]) {
+        self.append_runtime_films(source, films);
     }
 
     /// 用当前浏览列表建立显式放映队列；`feed` 保存分页上下文供播到末尾时继续加载。
@@ -1585,6 +1631,46 @@ impl PlaybackState {
 
     pub fn queue_count(&self) -> usize {
         self.queue_indices().len()
+    }
+
+    /// 从全局播放记录进入播放：切回原来源、安装影片并按记录进度续播。
+    fn play_history_entry(&mut self, index: usize, now: f64) {
+        let Some(record) = history::record(index) else {
+            return;
+        };
+        let source = record.source;
+        let Some(film) = history::film(index) else {
+            return;
+        };
+        if !plugin::is_enabled(source) {
+            self.show_toast(format!("{} 已停用，请在插件管理中启用", source.name()), now);
+            return;
+        }
+        if plugin::active() != source && !self.switch_source(source) {
+            return;
+        }
+        self.append_runtime_films(source, &[*film]);
+        let Some(film_index) = super::library::index_of(film) else {
+            return;
+        };
+        let resume = if film.duration > 0 {
+            record.position.clamp(0.0, film.duration as f64)
+        } else {
+            record.position.max(0.0)
+        };
+        self.positions[film_index] = resume;
+        self.select_film(film_index, true);
+        if self.current == film_index {
+            self.position = resume;
+            self.playing = true;
+            self.queue_reveal = true;
+            self.sync_position();
+            self.record_play_start();
+        }
+        self.queue_ids = Some(vec![film.id.to_owned()]);
+        self.queue_feed = None;
+        self.collection_scroll = 0.0;
+        self.library.close();
     }
 
     /// 上一部 / 下一部（在当前目录队列内循环），保持当前播放/暂停状态。
@@ -1871,6 +1957,12 @@ impl PlaybackState {
                 match entries.get(index) {
                     Some(LibraryEntry::Folder { id, .. }) => self.library.navigate_into(id.clone()),
                     Some(LibraryEntry::Film(film)) => {
+                        if self.library.global_history_mode() {
+                            if let Some(index) = history::index_of_film(film.id) {
+                                self.play_history_entry(index, now);
+                                return;
+                            }
+                        }
                         let source = film::active_source();
                         let hongguo_series = (source == SourceId::Hongguo)
                             .then(|| crate::media::hongguo::parse_series_film_id(film.id))
@@ -2034,6 +2126,13 @@ impl PlaybackState {
                 self.queue_scroll = offset.max(0.0);
                 self.queue_reveal = false;
             }
+            PlaybackAction::SetSideWidth(width) => {
+                self.side_width = if width.is_finite() {
+                    width.clamp(SIDE_MIN_W, SIDE_MAX_W)
+                } else {
+                    0.0
+                };
+            }
             PlaybackAction::SetCollectionScroll(offset) => {
                 self.collection_scroll = offset.max(0.0);
             }
@@ -2058,6 +2157,7 @@ impl PlaybackState {
                         } else {
                             self.playing = true;
                             self.queue_reveal = true;
+                            self.record_play_start();
                         }
                     }
                 }
@@ -2477,6 +2577,18 @@ impl PlaybackState {
                 crate::model::smb::mark_scanning();
                 dialog.busy = true;
                 dialog.message = Some(JellyfinFormMessage::info("正在连接 SMB 共享并扫描影片…"));
+            }
+            PlaybackAction::CancelSmbScan => {
+                let scanning = crate::model::smb::status()
+                    == crate::model::smb::SmbStatus::Scanning
+                    || self.smb_dialog.as_ref().is_some_and(|dialog| dialog.busy);
+                if scanning {
+                    crate::model::smb::mark_stopped();
+                    if let Some(dialog) = self.smb_dialog.as_mut() {
+                        dialog.busy = false;
+                        dialog.message = Some(JellyfinFormMessage::info("已停止连接扫描"));
+                    }
+                }
             }
             PlaybackAction::ScrollSmbList(delta) => {
                 if let Some(dialog) = self.smb_dialog.as_mut() {

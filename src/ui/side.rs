@@ -236,8 +236,8 @@ fn draw_queue(v: &mut View, rect: Rect, flow: bool) {
     v.ui.set_clip_rect(viewport.intersect(old_clip));
     for (i, film_index) in queue.iter().copied().enumerate() {
         let film = &film::library()[film_index];
-        let row_w = crate::ui::MEDIA_ITEM_W.min(inner_w(rect));
-        let row_x = inner_x(rect) + (inner_w(rect) - row_w).max(0.0) * 0.5;
+        let row_w = inner_w(rect);
+        let row_x = inner_x(rect);
         let row = Rect::from_min_size(
             Pos2::new(
                 row_x,

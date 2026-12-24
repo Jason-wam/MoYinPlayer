@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use super::probe::{self, ProbeInfo};
 use super::source::MediaSource;
@@ -79,7 +80,7 @@ impl ScanRoot {
 }
 
 /// 递归扫描单个本地文件夹。取消条件通过 `cancelled` 回调注入（后台线程用代次令牌判断）。
-pub fn scan_folder(root: &Path, cancelled: &dyn Fn() -> bool) -> ScanOutcome {
+pub fn scan_folder(root: &Path, cancelled: &(dyn Fn() -> bool + Sync)) -> ScanOutcome {
     scan_folders(&[ScanRoot::local(root)], None, cancelled)
 }
 
@@ -88,7 +89,7 @@ pub fn scan_folder(root: &Path, cancelled: &dyn Fn() -> bool) -> ScanOutcome {
 pub fn scan_folders(
     roots: &[ScanRoot],
     root_info_name: Option<&str>,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> ScanOutcome {
     let mut entries: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut outcome = ScanOutcome::default();
@@ -115,18 +116,51 @@ pub fn scan_folders(
             entries.push((path, root.label.clone()));
         }
     }
+    let limit = entries.len().min(MAX_FILES);
+    if entries.len() > MAX_FILES {
+        outcome
+            .notes
+            .push(format!("视频超过 {MAX_FILES} 个，仅扫描前 {MAX_FILES} 个"));
+    }
+    // 并行探测：SMB / NAS 上逐文件串行打开与抽帧延迟很高，限制在 4 个线程避免占满 IO。
+    let slots: Mutex<Vec<Option<Result<ProbeInfo, String>>>> =
+        Mutex::new((0..limit).map(|_| None).collect());
+    if limit > 0 && !cancelled() {
+        let next = AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 4)
+            .min(limit);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if cancelled() {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= limit {
+                        break;
+                    }
+                    let result = probe::probe(&entries[index].0);
+                    if let Ok(mut guard) = slots.lock() {
+                        guard[index] = Some(result);
+                    }
+                });
+            }
+        });
+    }
+    let probed = slots.into_inner().unwrap_or_default();
     let mut meta = HashMap::new();
-    for (i, (path, label)) in entries.iter().enumerate() {
+    for (i, slot) in probed.into_iter().enumerate() {
         if cancelled() {
             break;
         }
-        if i >= MAX_FILES {
-            outcome
-                .notes
-                .push(format!("视频超过 {MAX_FILES} 个，仅扫描前 {MAX_FILES} 个"));
-            break;
-        }
-        match probe::probe(path) {
+        let Some(result) = slot else {
+            continue;
+        };
+        let (path, label) = &entries[i];
+        match result {
             Ok(info) => {
                 total_bytes += info.file_size;
                 let audio_labels: Vec<String> = info
@@ -190,6 +224,109 @@ pub fn scan_folders(
         }
     }
     outcome
+}
+
+/// 按需探测一组明确的视频文件（不递归目录，供 SMB 打开文件夹时使用）。
+/// `merge_meta` 为 true 时保留已加载影片的媒体元信息，只追加本次结果。
+pub fn scan_files(
+    entries: &[(PathBuf, Option<String>)],
+    merge_meta: bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> ScanOutcome {
+    let mut outcome = ScanOutcome::default();
+    let limit = entries.len().min(MAX_FILES);
+    if entries.len() > MAX_FILES {
+        outcome
+            .notes
+            .push(format!("视频超过 {MAX_FILES} 个，仅扫描前 {MAX_FILES} 个"));
+    }
+    let slots: Mutex<Vec<Option<Result<ProbeInfo, String>>>> =
+        Mutex::new((0..limit).map(|_| None).collect());
+    if limit > 0 && !cancelled() {
+        let next = AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 4)
+            .min(limit);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if cancelled() {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= limit {
+                        break;
+                    }
+                    let result = probe::probe(&entries[index].0);
+                    if let Ok(mut guard) = slots.lock() {
+                        guard[index] = Some(result);
+                    }
+                });
+            }
+        });
+    }
+    let probed = slots.into_inner().unwrap_or_default();
+    let mut meta = HashMap::new();
+    for (i, slot) in probed.into_iter().enumerate() {
+        if cancelled() {
+            break;
+        }
+        let Some(result) = slot else {
+            continue;
+        };
+        let (path, label) = &entries[i];
+        match result {
+            Ok(info) => {
+                let audio_labels: Vec<String> = info
+                    .audio_tracks
+                    .iter()
+                    .map(|track| track.label.clone())
+                    .collect();
+                let film_id = path.to_string_lossy().into_owned();
+                meta.insert(
+                    film_id.clone(),
+                    FilmMediaMeta {
+                        audio_labels: if audio_labels.is_empty() {
+                            vec!["无音轨".to_owned()]
+                        } else {
+                            audio_labels
+                        },
+                        subtitle_path: info.subtitle_file.clone(),
+                    },
+                );
+                let (film, thumb) = build_film(path, info, outcome.films.len(), label.as_deref());
+                outcome.films.push(ScannedFilm { film, thumb });
+            }
+            Err(err) => {
+                outcome.failed += 1;
+                if outcome.notes.len() < 4 {
+                    outcome.notes.push(err);
+                }
+            }
+        }
+    }
+    if !meta.is_empty() {
+        if let Ok(mut guard) = FILM_META.write() {
+            if merge_meta {
+                match guard.as_mut() {
+                    Some(existing) => existing.extend(meta),
+                    None => *guard = Some(meta),
+                }
+            } else {
+                *guard = Some(meta);
+            }
+        }
+    }
+    outcome
+}
+
+/// 写入左栏来源卡 / 右栏片库卡使用的根目录摘要。
+pub fn set_root_info(name: &str, summary: String) {
+    if let Ok(mut guard) = ROOT_INFO.write() {
+        *guard = Some((name.to_owned(), summary));
+    }
 }
 
 /// 远程网络串流：用内嵌 FFmpeg 探测单个 URL，生成可安装到运行期片库的影片条目与元信息。

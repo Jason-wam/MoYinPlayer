@@ -560,6 +560,7 @@ impl Worker {
             (b"network-timeout\0", b"8\0"),
             (b"demuxer-max-bytes\0", b"64MiB\0"),
             (b"demuxer-readahead-secs\0", b"20\0"),
+            (b"volume-max\0", b"130\0"),
         ];
         for (key, value) in options {
             unsafe {
@@ -731,7 +732,7 @@ impl Worker {
             return;
         }
         self.volume = volume.clamp(0.0, 1.0);
-        self.set_double(b"volume\0", self.volume as f64 * 100.0);
+        self.set_double(b"volume\0", mpv_volume_percent(self.volume));
     }
 
     fn command_audio(&mut self, track: usize) {
@@ -961,7 +962,7 @@ impl Worker {
         self.set_flag(b"pause\0", false);
         self.set_flag(b"mute\0", self.pending_pause);
         self.set_double(b"speed\0", self.rate as f64);
-        self.set_double(b"volume\0", self.volume as f64 * 100.0);
+        self.set_double(b"volume\0", mpv_volume_percent(self.volume));
         self.set_string(b"vid\0", "auto");
         self.set_string(b"aid\0", "auto");
         self.set_string(b"sid\0", "no");
@@ -1290,6 +1291,15 @@ impl Worker {
     }
 }
 
+/// 界面音量映射到 libmpv 音量：界面 100% 对应 mpv 130%（约 +6.7 dB）。
+/// mpv 默认音量曲线在 100 时是 0 dB，实测比常见播放器/客户端听感偏小；
+/// 保留 mpv 的默认上限 130，既能接近其他软件的音量，也避免把音量拉得过高而削波。
+const MPV_VOLUME_MAX: f64 = 130.0;
+
+fn mpv_volume_percent(app_volume: f32) -> f64 {
+    app_volume.clamp(0.0, 1.0) as f64 * MPV_VOLUME_MAX
+}
+
 fn parse_audio_tracks(json: &str) -> Vec<i64> {
     serde_json::from_str::<serde_json::Value>(json)
         .ok()
@@ -1311,6 +1321,15 @@ mod tests {
         assert_eq!(fit_size(640, 360), (640, 360));
         assert_eq!(fit_size(1920, 1040), (1280, 692));
         assert_eq!(fit_size(0, 0), (0, 0));
+    }
+
+    #[test]
+    fn app_volume_maps_to_louder_mpv_scale() {
+        assert_eq!(mpv_volume_percent(0.0), 0.0);
+        assert!((mpv_volume_percent(0.5) - 65.0).abs() < 1e-6);
+        assert!((mpv_volume_percent(1.0) - 130.0).abs() < 1e-6);
+        assert!((mpv_volume_percent(2.0) - 130.0).abs() < 1e-6);
+        assert_eq!(mpv_volume_percent(-0.2), 0.0);
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct SmbLayout {
     pub fields: [Rect; 6],
     pub submit: Rect,
     pub rescan: Rect,
+    /// 连接 / 扫描进行中时显示的「停止扫描」按钮。
+    pub stop: Rect,
 }
 
 pub fn layout(screen: Rect, _dialog: &SmbDialog) -> SmbLayout {
@@ -124,7 +126,15 @@ pub fn layout(screen: Rect, _dialog: &SmbDialog) -> SmbLayout {
         Pos2::new(body_right - 140.0, buttons_y),
         Vec2::new(140.0, 34.0),
     );
-    let rescan = Rect::from_min_size(Pos2::new(body_x, buttons_y), Vec2::new(96.0, 34.0));
+    // 左下方放「重新扫描」与扫描中的「停止扫描」，窄面板时自适应压缩，避免压到主按钮。
+    let action_budget = (submit.left() - 8.0 - body_x).max(96.0);
+    let rescan_w = 96.0_f32.min(((action_budget - 8.0) * 0.5).max(48.0));
+    let stop_w = (action_budget - rescan_w - 8.0).clamp(48.0, 96.0);
+    let rescan = Rect::from_min_size(Pos2::new(body_x, buttons_y), Vec2::new(rescan_w, 34.0));
+    let stop = Rect::from_min_size(
+        Pos2::new(rescan.right() + 8.0, buttons_y),
+        Vec2::new(stop_w, 34.0),
+    );
 
     SmbLayout {
         panel,
@@ -136,6 +146,7 @@ pub fn layout(screen: Rect, _dialog: &SmbDialog) -> SmbLayout {
         fields,
         submit,
         rescan,
+        stop,
     }
 }
 
@@ -498,7 +509,8 @@ pub fn draw(v: &mut View, screen: Rect) {
             SmbField::Password => &dialog.password,
         };
         let label = match field {
-            SmbField::Host | SmbField::Share => format!("{} *", field.label()),
+            SmbField::Host => format!("{} *", field.label()),
+            SmbField::Share => "共享名（可留空）".to_owned(),
             _ => field.label().to_owned(),
         };
         let placeholder = match field {
@@ -542,7 +554,7 @@ pub fn draw(v: &mut View, screen: Rect) {
                 Stroke::new(1.0, theme::line()),
                 StrokeKind::Inside,
             );
-            let copy = "主机可填 IP 或 NAS 名称；共享名区分大小写；子目录可留空。保存后自动挂载并扫描，多台设备会合并为一个片库。";
+            let copy = "主机填 IP 或 NAS 名称；共享名可留空自动发现（如 Windows 的 D$），也可填 \\\\主机\\video 里的 video，不是显示名称；子目录可留空。保存后自动挂载并扫描。";
             let galley = draw::layout_wrapped(
                 &p,
                 copy,
@@ -565,10 +577,19 @@ pub fn draw(v: &mut View, screen: Rect) {
     draw_status(v, &dialog, status_rect);
 
     // ── 按钮 ─────────────────────────────────────────────────────────
-    let rescan_enabled = !dialog.busy && !shares.is_empty();
+    let scanning = dialog.busy;
+    let rescan_enabled = !scanning && !shares.is_empty();
     let (rescan_hover, rescan_clicked) = v.click("smb-rescan", l.rescan);
     if rescan_clicked && rescan_enabled {
         v.push(PlaybackAction::RescanSmbShares);
+    }
+    let (stop_hover, stop_clicked) = if scanning {
+        v.click("smb-stop", l.stop)
+    } else {
+        (0.0, false)
+    };
+    if stop_clicked && scanning {
+        v.push(PlaybackAction::CancelSmbScan);
     }
     let submit_enabled = !dialog.busy;
     let (submit_hover, submit_clicked) = v.click("smb-submit", l.submit);
@@ -603,6 +624,29 @@ pub fn draw(v: &mut View, screen: Rect) {
             rescan_color,
             HAlign::Center,
         );
+
+        if scanning {
+            let stop_fill = if stop_hover > 0.0 {
+                theme::rgba(0xF5, 0x9D, 0x86, 44)
+            } else {
+                theme::rgba(0x2A, 0x1B, 0x17, 220)
+            };
+            p.rect_filled(l.stop, CornerRadius::same(9), stop_fill);
+            p.rect_stroke(
+                l.stop,
+                CornerRadius::same(9),
+                Stroke::new(1.0, theme::rgba(0xF5, 0x9D, 0x86, 120)),
+                StrokeKind::Inside,
+            );
+            let stop_color = draw::mix(ERROR_COLOR, theme::INK, stop_hover * 0.35);
+            draw::galley_in(
+                &p,
+                l.stop,
+                draw::layout(&p, "停止扫描", theme::medium(12.0), stop_color, 0.0),
+                stop_color,
+                HAlign::Center,
+            );
+        }
 
         let submit_fill = if !submit_enabled {
             theme::rgba(0xF2, 0xA1, 0x3D, 96)

@@ -15,11 +15,15 @@ pub mod smb;
 
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, CornerRadius, Key, Modifiers, Painter, Pos2, Rect, Ui, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, Key, Modifiers, Painter, Pos2, Rect, Sense, Ui, Vec2,
+};
 
 use crate::assets::Assets;
 use crate::model::library::LibraryCategory;
-use crate::model::playback::{PlaybackAction, PlaybackState, SideTab, Toast, TOAST_FADE_SECS};
+use crate::model::playback::{
+    PlaybackAction, PlaybackState, SideTab, Toast, SIDE_MAX_W, SIDE_MIN_W, TOAST_FADE_SECS,
+};
 use crate::theme;
 use draw::View;
 
@@ -187,20 +191,56 @@ where
         block_under_overlay(&mut view, rect, state.library.open || state.plugins_open);
         center::draw_window_player(&mut view, rect);
     } else {
-        let (pad_y, pad_x, gap, rail_w, side_w) = if compact {
-            (12.0, 14.0, 12.0, 206.0, 258.0)
+        let (pad_y, pad_x, gap, rail_w) = if compact {
+            (12.0, 14.0, 12.0, 206.0)
         } else {
-            (14.0, 16.0, 14.0, 224.0, 292.0)
+            (14.0, 16.0, 14.0, 224.0)
         };
         let inner = Rect::from_min_max(
             Pos2::new(rect.left() + pad_x, rect.top() + pad_y),
             Pos2::new(rect.right() - pad_x, rect.bottom() - pad_y),
         );
+        let side_w = resolve_side_width(inner.width(), rail_w, gap, compact, state.side_width);
         let rail_rect = Rect::from_min_size(inner.min, Vec2::new(rail_w, inner.height()));
         let side_rect = Rect::from_min_size(
             Pos2::new(inner.right() - side_w, inner.top()),
             Vec2::new(side_w, inner.height()),
         );
+        // 右侧面板左边缘拖拽手柄：位于中间栏与右栏的间隙中，拖动改变面板宽度。
+        if !state.library.open && !state.plugins_open {
+            let handle = Rect::from_min_max(
+                Pos2::new(side_rect.left() - gap * 0.5 - 6.0, side_rect.top()),
+                Pos2::new(side_rect.left() - gap * 0.5 + 6.0, side_rect.bottom()),
+            );
+            let response = ui.interact(
+                handle,
+                ui.scope_id().with("side-width-handle"),
+                Sense::drag(),
+            );
+            let active = response.hovered() || response.dragged();
+            if active {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            if response.dragged() {
+                let delta = response.drag_delta().x;
+                if delta.abs() > 0.001 {
+                    let max_side = SIDE_MAX_W
+                        .min((inner.width() - rail_w - gap * 2.0 - MIN_CENTER_W).max(SIDE_MIN_W));
+                    let next = (side_w - delta).clamp(SIDE_MIN_W, max_side);
+                    if (next - side_w).abs() > 0.001 {
+                        actions.push(PlaybackAction::SetSideWidth(next));
+                    }
+                }
+            }
+            if active {
+                let p = ui.painter();
+                let line = Rect::from_min_size(
+                    Pos2::new(handle.center().x - 1.0, handle.top() + 14.0),
+                    Vec2::new(2.0, (handle.height() - 28.0).max(0.0)),
+                );
+                p.rect_filled(line, CornerRadius::same(1), theme::white_alpha(64));
+            }
+        }
         let center_col = Rect::from_min_max(
             Pos2::new(rail_rect.right() + gap, inner.top()),
             Pos2::new(side_rect.left() - gap, inner.bottom()),
@@ -401,17 +441,37 @@ pub struct ShellGeometry {
     pub side: Rect,
 }
 
-pub fn shell_geometry(rect: Rect) -> ShellGeometry {
-    let compact = rect.width() <= 1260.0;
-    let (pad_y, pad_x, gap, rail_w, side_w) = if compact {
-        (12.0, 14.0, 12.0, 206.0, 258.0)
+/// 中间栏保留的最小宽度；窗口较窄时限制右侧面板最大宽度，避免挤压播放器。
+const MIN_CENTER_W: f32 = 360.0;
+
+fn resolve_side_width(inner_w: f32, rail_w: f32, gap: f32, compact: bool, requested: f32) -> f32 {
+    let default_w = if compact { 258.0 } else { 292.0 };
+    let max_w = SIDE_MAX_W.min((inner_w - rail_w - gap * 2.0 - MIN_CENTER_W).max(SIDE_MIN_W));
+    let wanted = if requested.is_finite() && requested > 0.0 {
+        requested
     } else {
-        (14.0, 16.0, 14.0, 224.0, 292.0)
+        default_w
+    };
+    wanted.clamp(SIDE_MIN_W.min(max_w), max_w)
+}
+
+pub fn shell_geometry(rect: Rect) -> ShellGeometry {
+    shell_geometry_with_side(rect, 0.0)
+}
+
+/// 三栏布局几何，可传入用户调整后的右栏宽度（0 表示默认宽度）。
+pub fn shell_geometry_with_side(rect: Rect, requested_side_width: f32) -> ShellGeometry {
+    let compact = rect.width() <= 1260.0;
+    let (pad_y, pad_x, gap, rail_w) = if compact {
+        (12.0, 14.0, 12.0, 206.0)
+    } else {
+        (14.0, 16.0, 14.0, 224.0)
     };
     let inner = Rect::from_min_max(
         Pos2::new(rect.left() + pad_x, rect.top() + pad_y),
         Pos2::new(rect.right() - pad_x, rect.bottom() - pad_y),
     );
+    let side_w = resolve_side_width(inner.width(), rail_w, gap, compact, requested_side_width);
     let rail = Rect::from_min_size(inner.min, Vec2::new(rail_w, inner.height()));
     let side = Rect::from_min_size(
         Pos2::new(inner.right() - side_w, inner.top()),

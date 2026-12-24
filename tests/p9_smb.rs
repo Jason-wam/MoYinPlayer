@@ -212,7 +212,10 @@ fn smb_config_credentials_and_compat_roundtrip() {
     assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
     let cfg = loaded.config;
     assert_eq!(cfg.active_source, SourceId::Smb);
-    assert_eq!(cfg.enabled, [true, false, true, true, true, true, true, true]);
+    assert_eq!(
+        cfg.enabled,
+        [true, false, true, true, true, true, true, true]
+    );
     assert_eq!(cfg.smb.shares.len(), 1);
     assert_eq!(cfg.smb.shares[0].name, "客厅 NAS");
     assert_eq!(cfg.smb.shares[0].path, "movies");
@@ -263,12 +266,40 @@ fn smb_config_credentials_and_compat_roundtrip() {
             failed: 0
         }
     );
+    // 重新扫描期间用户点击停止：应恢复之前的已连接状态。
+    smb::mark_scanning();
+    assert_eq!(smb::status(), SmbStatus::Scanning);
+    smb::mark_stopped();
+    assert_eq!(
+        smb::status(),
+        SmbStatus::Ready {
+            shares: 2,
+            films: 7,
+            failed: 0
+        }
+    );
     let shown = smb::display_path(
         "/Users/demo/Library/Application Support/MOYIN/smb-mounts/share-1/film/A.mp4",
     );
     assert_eq!(shown, "smb://192.168.1.20/video/movies/2026/film/A.mp4");
     let windows = smb::display_path("\\\\192.168.1.30\\movies\\b.MP4");
     assert_eq!(windows, "smb://192.168.1.30/movies/b.MP4");
+
+    // 共享名留空时按自动发现的共享逐项挂载，路径展示保留实际共享名（如 D$）。
+    smb::set_prefs(SmbPrefs {
+        shares: vec![SmbShare {
+            id: "share-3".to_owned(),
+            name: String::new(),
+            host: "192.168.1.40".to_owned(),
+            share: String::new(),
+            path: "movies".to_owned(),
+            username: String::new(),
+        }],
+    });
+    let auto = smb::display_path(
+        "/Users/demo/Library/Application Support/MOYIN/smb-mounts/share-3/D$/movies/A.mp4",
+    );
+    assert_eq!(auto, "smb://192.168.1.40/D$/movies/A.mp4");
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -322,6 +353,9 @@ fn smb_dialog_layout_fields_row_actions_and_esc() {
     assert!(has_text(&texts, "我的共享 · 0/16"));
     assert!(has_text(&texts, "添加共享"));
     assert!(has_text(&texts, "保存并扫描"));
+    assert!(has_text(&texts, "共享名（可留空）"));
+    assert!(has_text_containing(&texts, "共享名可留空自动发现"));
+    assert!(!has_text(&texts, "停止扫描"), "非扫描状态不显示停止按钮");
     assert!(has_text_containing(&texts, "还没有共享项"));
 
     for (w, height) in [(W, H), (960.0, 640.0), (1180.0, 760.0)] {
@@ -339,6 +373,9 @@ fn smb_dialog_layout_fields_row_actions_and_esc() {
         assert!(l.rows[4].bottom() <= l.list_area.bottom() + 0.5);
         assert!(l.submit.top() > l.fields[5].bottom());
         assert!(l.rescan.left() < l.submit.left());
+        assert!(l.panel.contains_rect(l.stop));
+        assert!(l.stop.left() >= l.rescan.right());
+        assert!(l.stop.right() <= l.submit.left());
         assert!(l.close.right() <= l.panel.right());
     }
 
@@ -362,9 +399,18 @@ fn smb_dialog_layout_fields_row_actions_and_esc() {
     let dialog = h.state.smb_dialog.as_ref().unwrap();
     assert!(dialog.busy);
     assert_eq!(dialog.password, "s3cret");
+    let texts = h.frame();
+    assert!(has_text(&texts, "停止扫描"), "扫描中应显示停止按钮");
+    h.click_text(|t| t == "停止扫描");
+    let dialog = h.state.smb_dialog.as_ref().unwrap();
+    assert!(!dialog.busy, "点击停止扫描后表单应恢复可操作");
+    assert_eq!(smb::status(), SmbStatus::Configured);
+    assert!(dialog
+        .message
+        .as_ref()
+        .is_some_and(|message| message.text.contains("已停止连接扫描")));
     smb::mark_ready(1, 4, 0);
     if let Some(dialog) = h.state.smb_dialog.as_mut() {
-        dialog.busy = false;
         dialog.password.clear();
     }
     let texts = h.frame();
@@ -374,17 +420,16 @@ fn smb_dialog_layout_fields_row_actions_and_esc() {
 
     // 新增第二个共享，再删除第一个；列表与配置同步。
     h.state.apply(PlaybackAction::NewSmbShare, h.time);
-    for (field, value) in [
-        (SmbField::Name, "书房"),
-        (SmbField::Host, "192.168.1.30"),
-        (SmbField::Share, "movies"),
-    ] {
+    // 第二个共享不填共享名：模拟 Windows 盘符共享，保存时应允许留空并等待自动发现。
+    for (field, value) in [(SmbField::Name, "书房"), (SmbField::Host, "192.168.1.30")] {
         h.state
             .apply(PlaybackAction::SetSmbField(field, value.to_owned()), h.time);
     }
     h.state.apply(PlaybackAction::SubmitSmbShare, h.time);
     assert_eq!(smb::prefs().shares.len(), 2);
     assert_eq!(smb::prefs().shares[1].id, "share-2");
+    assert_eq!(smb::prefs().shares[1].share, "");
+    assert_eq!(smb::prefs().shares[1].endpoint(), "192.168.1.30");
     if let Some(dialog) = h.state.smb_dialog.as_mut() {
         dialog.busy = false;
     }

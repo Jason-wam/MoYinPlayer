@@ -65,10 +65,12 @@ fn film_catalog_and_formatting_rules() {
 
 #[test]
 fn library_categories_and_search() {
+    moban_player::model::history::clear();
     assert_eq!(library::count(LibraryCategory::Now), 8);
     assert_eq!(library::count(LibraryCategory::All), 8);
     assert_eq!(library::count(LibraryCategory::Watch), 3);
-    assert_eq!(library::count(LibraryCategory::History), 7);
+    // 播放记录改为跨来源全局记录：没有播放过影片时为空。
+    assert_eq!(library::count(LibraryCategory::History), 0);
 
     let by_director = library::search(LibraryCategory::All, "林知远");
     let ids: Vec<_> = by_director.iter().map(|f| f.id).collect();
@@ -86,8 +88,7 @@ fn library_categories_and_search() {
     assert_eq!(library::search(LibraryCategory::Watch, "").len(), 3);
     assert!(library::search(LibraryCategory::Watch, "4K").is_empty());
     let history = library::search(LibraryCategory::History, "");
-    assert_eq!(history.len(), 7);
-    assert!(history.iter().all(|f| f.progress > 0));
+    assert!(history.is_empty());
 }
 
 #[test]

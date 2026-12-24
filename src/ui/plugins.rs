@@ -118,7 +118,9 @@ fn source_icon(source: SourceId) -> Icon {
     match source {
         SourceId::Local => Icon::HardDrives,
         SourceId::Jellyfin | SourceId::Emby => Icon::MonitorPlay,
-        SourceId::Bilibili | SourceId::Douyin | SourceId::DouyinJingxuan | SourceId::Hongguo => Icon::Play,
+        SourceId::Bilibili | SourceId::Douyin | SourceId::DouyinJingxuan | SourceId::Hongguo => {
+            Icon::Play
+        }
         SourceId::Smb => Icon::HardDrives,
     }
 }

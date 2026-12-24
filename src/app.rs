@@ -62,8 +62,10 @@ enum ScanResult {
     Stream(String, ScanOutcome),
 }
 
-/// 后台 SMB 扫描结果：聚合扫描结果、成功挂载数、各共享错误与取消标记。
+/// 后台 SMB 连接结果：根目录与顶层列表、顶层视频探测结果、各共享错误与取消标记。
 struct SmbScanOutcome {
+    roots: Vec<smb_model::SmbRoot>,
+    listings: Vec<(String, Vec<smb_model::SmbEntry>)>,
     outcome: ScanOutcome,
     connected: usize,
     errors: Vec<(String, String)>,
@@ -75,6 +77,20 @@ struct SmbJob {
     cancel: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     rx: Receiver<(u64, SmbScanOutcome)>,
+}
+
+/// SMB 单个文件夹按需加载结果。
+struct SmbDirLoad {
+    entries: Vec<smb_model::SmbEntry>,
+    outcome: ScanOutcome,
+}
+
+struct SmbDirJob {
+    generation: u64,
+    path: String,
+    cancel: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    rx: Receiver<(u64, String, Result<SmbDirLoad, String>)>,
 }
 
 struct JellyfinJob {
@@ -412,6 +428,8 @@ pub struct ShutterApp {
     scan_rx: Option<Receiver<ScanResult>>,
     scan_job: Option<ScanJob>,
     scanning: bool,
+    /// 本次启动后是否已按配置目录完成过本地片库扫描（首次打开本地片库时再触发）。
+    local_scan_loaded: bool,
     startup_scan: Option<Vec<PathBuf>>,
     startup_remote: Option<String>,
     pending_autoplay: bool,
@@ -458,6 +476,9 @@ pub struct ShutterApp {
     smb_prefs: SmbPrefs,
     smb_job: Option<SmbJob>,
     smb_generation: u64,
+    smb_dir_job: Option<SmbDirJob>,
+    smb_dir_generation: u64,
+    smb_films: Vec<film::Film>,
     douyin_prefs: DouyinPrefs,
     douyin_verify_job: Option<DouyinVerifyJob>,
     douyin_verify_generation: u64,
@@ -574,6 +595,12 @@ impl ShutterApp {
             .find_map(|(_, startup_lib)| startup_lib.warning.clone())
             .or(bilibili_warning)
             .or(douyin_warning);
+        let configured_local_dirs = loaded.config.local_directories();
+        if !configured_local_dirs.is_empty() {
+            // 有本地目录配置时先用空片库占位，避免启动阶段展示内置演示影片；
+            // 真正的扫描推迟到用户打开本地片库 / 切到本地来源时触发。
+            film::install_local_library(Vec::new());
+        }
         let state = PlaybackState::from_config(&loaded.config);
 
         // 验收/调试用：`SHUTTER_SCAN_DIR` 自动扫描目录；`SHUTTER_REMOTE_URL` 直接打开网络串流；
@@ -587,28 +614,14 @@ impl ShutterApp {
         let startup_douyin_cookie = non_empty_env("SHUTTER_DOUYIN_COOKIE");
         let startup_douyin_auto = non_empty_env("SHUTTER_DOUYIN_AUTO").as_deref() == Some("1");
         let recent_scan_dir = loaded.config.recent_scan_dir.clone();
-        let configured_local_dirs = loaded.config.local_directories();
         let startup_scan = if startup_remote.is_some()
             || startup_jellyfin.is_some()
             || startup_bilibili_cookie.is_some()
             || startup_douyin_cookie.is_some()
         {
             None
-        } else if let Some(dir) = env_scan {
-            Some(vec![dir])
-        } else if loaded.config.active_source.is_local() {
-            let dirs: Vec<PathBuf> = configured_local_dirs
-                .iter()
-                .map(PathBuf::from)
-                .filter(|dir| dir.is_dir())
-                .collect();
-            if dirs.is_empty() {
-                None
-            } else {
-                Some(dirs)
-            }
         } else {
-            None
+            env_scan.map(|dir| vec![dir])
         };
         let pending_autoplay = std::env::var("SHUTTER_AUTOPLAY").ok().as_deref() == Some("1");
         let credential_slots = loaded.config.credential_slots.clone();
@@ -639,6 +652,7 @@ impl ShutterApp {
             scan_rx: None,
             scan_job: None,
             scanning: false,
+            local_scan_loaded: false,
             startup_scan,
             startup_remote,
             pending_autoplay,
@@ -685,6 +699,9 @@ impl ShutterApp {
             smb_prefs,
             smb_job: None,
             smb_generation: 0,
+            smb_dir_job: None,
+            smb_dir_generation: 0,
+            smb_films: Vec::new(),
             douyin_prefs,
             douyin_verify_job: None,
             douyin_verify_generation: 0,
@@ -828,6 +845,7 @@ impl ShutterApp {
         self.poll_jellyfin(&ctx);
         self.poll_scan(&ctx);
         self.poll_smb(&ctx);
+        self.poll_smb_dir(&ctx);
         self.poll_engine(&ctx);
         self.assets.poll(&ctx);
 
@@ -848,6 +866,8 @@ impl ShutterApp {
         self.poll_jellyfin_children(&ctx);
         self.poll_jellyfin_frames(&ctx);
         self.ensure_jellyfin_folder_loaded(&ctx);
+        self.poll_smb_dir(&ctx);
+        self.ensure_smb_browse_loaded(&ctx);
         self.poll_bilibili(&ctx);
         self.ensure_bilibili_posters(&ctx);
         self.drive_bilibili(&ctx);
@@ -907,6 +927,7 @@ impl ShutterApp {
             ctx.request_repaint();
         } else if self.scanning
             || self.smb_job.is_some()
+            || self.smb_dir_job.is_some()
             || self.jellyfin_job.is_some()
             || self.jellyfin_children_job.is_some()
             || self.jellyfin_frame_job.is_some()
@@ -1169,6 +1190,11 @@ impl ShutterApp {
             self.stop_engine();
             self.engine_error_notified = None;
             self.start_hongguo_play(series_id, number, ctx);
+            return;
+        }
+        if self.state.film().path.trim().is_empty() {
+            self.stop_engine();
+            self.state.playing = false;
             return;
         }
         let source = media_source_for(self.state.film());
@@ -4241,17 +4267,28 @@ impl ShutterApp {
         self.smb_generation = self.smb_generation.wrapping_add(1);
     }
 
+    fn cancel_smb_dir_job(&mut self) {
+        if let Some(job) = self.smb_dir_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.smb_dir_generation = self.smb_dir_generation.wrapping_add(1);
+    }
+
     fn start_smb_scan(&mut self, ctx: &Context) {
         self.cancel_smb_job();
+        self.cancel_smb_dir_job();
         let shares = self.smb_prefs.shares.clone();
         if shares.is_empty() {
+            smb_model::clear_browse();
             smb_model::mark_scanning();
             return;
         }
         smb_model::mark_scanning();
         if let Some(dialog) = self.state.smb_dialog.as_mut() {
             dialog.busy = true;
-            dialog.message = Some(JellyfinFormMessage::info("正在连接 SMB 共享并扫描影片…"));
+            dialog.message = Some(JellyfinFormMessage::info(
+                "正在连接 SMB 共享并列出顶层目录…",
+            ));
         }
         self.smb_generation = self.smb_generation.wrapping_add(1);
         let generation = self.smb_generation;
@@ -4261,35 +4298,64 @@ impl ShutterApp {
         let ctx_for_thread = ctx.clone();
         let (tx, rx) = mpsc::channel();
         let join = std::thread::Builder::new()
-            .name("shutter-smb-scan".to_owned())
+            .name("shutter-smb-connect".to_owned())
             .spawn(move || {
-                let mut roots: Vec<ScanRoot> = Vec::new();
+                let mut roots: Vec<smb_model::SmbRoot> = Vec::new();
+                let mut listings: Vec<(String, Vec<smb_model::SmbEntry>)> = Vec::new();
                 let mut errors: Vec<(String, String)> = Vec::new();
                 for share in &shares {
                     if worker_cancel.load(Ordering::Relaxed) {
                         break;
                     }
                     let password = smb_model::load_password_from(&config_root, &share.id);
-                    match smb_media::connect_share(&config_root, share, password.as_deref()) {
-                        Ok(path) => roots.push(ScanRoot {
-                            path,
-                            label: Some(share.display_name()),
-                        }),
+                    match smb_media::connect_share_roots(&config_root, share, password.as_deref()) {
+                        Ok(connected) => {
+                            for item in connected {
+                                if worker_cancel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let path = item.path.to_string_lossy().into_owned();
+                                let root = smb_model::SmbRoot {
+                                    label: item.label,
+                                    path: path.clone(),
+                                };
+                                match smb_media::read_directory(&item.path) {
+                                    Ok(entries) => {
+                                        listings.push((path, entries));
+                                    }
+                                    Err(err) => {
+                                        errors.push((root.label.clone(), err));
+                                        listings.push((path, Vec::new()));
+                                    }
+                                }
+                                roots.push(root);
+                            }
+                        }
                         Err(err) => errors.push((share.display_name(), err)),
                     }
                 }
                 let connected = roots.len();
-                let outcome = if worker_cancel.load(Ordering::Relaxed) || roots.is_empty() {
+                let mut top_files: Vec<(PathBuf, Option<String>)> = Vec::new();
+                for root in &roots {
+                    let Some((_, entries)) = listings.iter().find(|(path, _)| path == &root.path)
+                    else {
+                        continue;
+                    };
+                    for entry in entries.iter().filter(|entry| !entry.is_dir) {
+                        top_files.push((PathBuf::from(&entry.path), Some(root.label.clone())));
+                    }
+                }
+                let outcome = if worker_cancel.load(Ordering::Relaxed) || top_files.is_empty() {
                     ScanOutcome::default()
                 } else {
-                    scan::scan_folders(&roots, Some("SMB 局域网"), &|| {
-                        worker_cancel.load(Ordering::Relaxed)
-                    })
+                    scan::scan_files(&top_files, false, &|| worker_cancel.load(Ordering::Relaxed))
                 };
                 let cancelled = worker_cancel.load(Ordering::Relaxed);
                 let _ = tx.send((
                     generation,
                     SmbScanOutcome {
+                        roots,
+                        listings,
                         outcome,
                         connected,
                         errors,
@@ -4305,7 +4371,7 @@ impl ShutterApp {
             join,
             rx,
         });
-        self.toast("正在连接 SMB 共享并扫描影片…", ctx);
+        self.toast("正在连接 SMB 共享并列出顶层目录…", ctx);
     }
 
     fn poll_smb(&mut self, ctx: &Context) {
@@ -4356,6 +4422,8 @@ impl ShutterApp {
 
     fn apply_smb_outcome(&mut self, result: SmbScanOutcome, ctx: &Context) {
         let SmbScanOutcome {
+            roots,
+            listings,
             outcome,
             connected,
             errors,
@@ -4367,7 +4435,7 @@ impl ShutterApp {
         let found = outcome.films.len();
         let failed_shares = errors.len();
         let first_error = errors.first().map(|(name, err)| format!("{name}：{err}"));
-        if found > 0 {
+        if connected > 0 {
             let active_smb = film::active_source() == SourceId::Smb;
             if active_smb {
                 let previous = self.state.capture_config();
@@ -4385,7 +4453,10 @@ impl ShutterApp {
                     }
                 }
                 let films: Vec<film::Film> = outcome.films.iter().map(|item| item.film).collect();
+                self.smb_films = films.clone();
                 film::install_source_library(SourceId::Smb, films);
+                smb_model::install_browse(roots, listings);
+                scan::set_root_info("SMB 局域网", format!("{connected} 个共享"));
                 self.reload_library_state(&previous);
             } else {
                 for item in &outcome.films {
@@ -4400,44 +4471,27 @@ impl ShutterApp {
                     }
                 }
                 let films: Vec<film::Film> = outcome.films.iter().map(|item| item.film).collect();
+                self.smb_films = films.clone();
                 film::install_source_library(SourceId::Smb, films);
+                smb_model::install_browse(roots, listings);
+                scan::set_root_info("SMB 局域网", format!("{connected} 个共享"));
             }
             smb_model::mark_ready(connected, found, failed_shares);
-            let skipped = if outcome.failed > 0 {
-                format!(" · 跳过 {} 个无法解码的文件", outcome.failed)
-            } else {
-                String::new()
+            let detail = match first_error {
+                Some(error) => format!(" · {failed_shares} 个失败：{error}"),
+                None => String::new(),
             };
+            let message =
+                format!("已连接 {connected} 个共享 · 顶层目录已加载（打开文件夹按需加载）{detail}");
             if let Some(dialog) = self.state.smb_dialog.as_mut() {
                 dialog.busy = false;
-                dialog.message = Some(match first_error {
-                    Some(error) if failed_shares > 0 => JellyfinFormMessage::info(format!(
-                        "已连接 {connected} 个共享 · {found} 部影片 · {failed_shares} 个失败：{error}{skipped}"
-                    )),
-                    _ => JellyfinFormMessage::success(format!(
-                        "已连接 {connected} 个共享 · {found} 部影片{skipped}"
-                    )),
+                dialog.message = Some(if failed_shares > 0 {
+                    JellyfinFormMessage::info(message.clone())
+                } else {
+                    JellyfinFormMessage::success(message.clone())
                 });
             }
-            let msg = if failed_shares > 0 {
-                format!("已扫描 {found} 部影片 · {failed_shares} 个共享不可用")
-            } else {
-                format!("已扫描 {found} 部影片 · {connected} 个共享")
-            };
-            self.toast(msg, ctx);
-        } else if connected > 0 {
-            let detail = outcome
-                .notes
-                .first()
-                .map(|note| format!("（{note}）"))
-                .unwrap_or_default();
-            smb_model::mark_ready(connected, 0, failed_shares);
-            let message = format!("已连接 {connected} 个共享，但未找到可播放视频{detail}");
-            if let Some(dialog) = self.state.smb_dialog.as_mut() {
-                dialog.busy = false;
-                dialog.message = Some(JellyfinFormMessage::info(message.clone()));
-            }
-            self.toast(message, ctx);
+            self.toast(format!("已连接 {connected} 个共享 · 顶层目录已加载"), ctx);
         } else {
             let message = match errors.first() {
                 Some((name, err)) if failed_shares > 1 => {
@@ -4451,7 +4505,150 @@ impl ShutterApp {
                 dialog.busy = false;
                 dialog.message = Some(JellyfinFormMessage::error(message.clone()));
             }
-            self.toast(format!("SMB 扫描失败：{message}"), ctx);
+            self.toast(format!("SMB 连接失败：{message}"), ctx);
+        }
+        ctx.request_repaint();
+    }
+
+    /// 打开尚未加载的 SMB 文件夹时，在后台列出直接子项并探测该层视频。
+    fn ensure_smb_browse_loaded(&mut self, ctx: &Context) {
+        if !self.state.library.open || !self.state.library.smb_browsing() {
+            return;
+        }
+        if film::active_source() != SourceId::Smb
+            || self.smb_dir_job.is_some()
+            || self.smb_job.is_some()
+        {
+            return;
+        }
+        let Some(current) = self.state.library.smb_path.last().cloned() else {
+            return;
+        };
+        if smb_model::dir_loaded(&current)
+            || smb_model::dir_loading(&current)
+            || smb_model::dir_error(&current).is_some()
+        {
+            return;
+        }
+        self.start_smb_dir_load(current, ctx);
+    }
+
+    fn start_smb_dir_load(&mut self, path: String, ctx: &Context) {
+        self.cancel_smb_dir_job();
+        if !smb_model::mark_dir_loading(&path) {
+            return;
+        }
+        self.smb_dir_generation = self.smb_dir_generation.wrapping_add(1);
+        let generation = self.smb_dir_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let path_for_thread = PathBuf::from(&path);
+        let path_for_send = path.clone();
+        let job_path = path.clone();
+        let label = smb_model::root_for_path(&path)
+            .map(|root| root.label)
+            .unwrap_or_else(|| "SMB".to_owned());
+        let ctx_for_thread = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::Builder::new()
+            .name("shutter-smb-folder".to_owned())
+            .spawn(move || {
+                let result = smb_media::read_directory(&path_for_thread).map(|entries| {
+                    let files: Vec<(PathBuf, Option<String>)> = entries
+                        .iter()
+                        .filter(|entry| !entry.is_dir)
+                        .map(|entry| (PathBuf::from(&entry.path), Some(label.clone())))
+                        .collect();
+                    let outcome = if files.is_empty() || worker_cancel.load(Ordering::Relaxed) {
+                        ScanOutcome::default()
+                    } else {
+                        scan::scan_files(&files, true, &|| worker_cancel.load(Ordering::Relaxed))
+                    };
+                    SmbDirLoad { entries, outcome }
+                });
+                let _ = tx.send((generation, path_for_send, result));
+                ctx_for_thread.request_repaint();
+            })
+            .ok();
+        self.smb_dir_job = Some(SmbDirJob {
+            generation,
+            path: job_path,
+            cancel,
+            join,
+            rx,
+        });
+        ctx.request_repaint();
+    }
+
+    fn poll_smb_dir(&mut self, ctx: &Context) {
+        let received = match self.smb_dir_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(message) => Some(message),
+                Err(mpsc::TryRecvError::Disconnected) => Some((
+                    job.generation,
+                    job.path.clone(),
+                    Err("SMB 文件夹加载任务意外中断".to_owned()),
+                )),
+                Err(mpsc::TryRecvError::Empty) => None,
+            },
+            None => None,
+        };
+        let Some((generation, path, result)) = received else {
+            return;
+        };
+        if let Some(job) = self.smb_dir_job.take() {
+            if let Some(join) = job.join {
+                let _ = join.join();
+            }
+        }
+        if generation != self.smb_dir_generation {
+            return;
+        }
+        match result {
+            Ok(load) => {
+                let mut new_films: Vec<film::Film> = Vec::new();
+                for item in &load.outcome.films {
+                    if let Some(thumb) = &item.thumb {
+                        self.assets.set_thumbnail(
+                            ctx,
+                            item.film.id,
+                            thumb.width,
+                            thumb.height,
+                            &thumb.rgba,
+                        );
+                    }
+                    if !self.smb_films.iter().any(|film| film.id == item.film.id) {
+                        self.smb_films.push(item.film);
+                        new_films.push(item.film);
+                    }
+                }
+                smb_model::finish_dir_loading(&path, load.entries);
+                if !new_films.is_empty() {
+                    film::install_source_library(SourceId::Smb, self.smb_films.clone());
+                    if film::active_source() == SourceId::Smb {
+                        self.state.extend_source_library(SourceId::Smb, &new_films);
+                    }
+                }
+                if load.outcome.failed > 0 {
+                    self.toast(
+                        format!("该文件夹有 {} 个视频无法解码", load.outcome.failed),
+                        ctx,
+                    );
+                }
+            }
+            Err(err) => {
+                smb_model::fail_dir_loading(&path, err.clone());
+                self.toast(format!("加载文件夹失败：{err}"), ctx);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn handle_smb_cancel_scan(&mut self, ctx: &Context) {
+        let had_job = self.smb_job.is_some();
+        self.cancel_smb_job();
+        if had_job {
+            self.toast("已停止 SMB 连接扫描", ctx);
         }
         ctx.request_repaint();
     }
@@ -4505,6 +4702,9 @@ impl ShutterApp {
         self.save_config_now();
         if self.smb_prefs.is_empty() {
             self.cancel_smb_job();
+            self.cancel_smb_dir_job();
+            self.smb_films.clear();
+            smb_model::clear_browse();
             film::uninstall_source_library(SourceId::Smb);
             if film::active_source() == SourceId::Smb {
                 let previous = self.state.capture_config();
@@ -4544,6 +4744,7 @@ impl ShutterApp {
             return;
         }
         self.set_local_dirs_from_paths(&folders);
+        self.local_scan_loaded = false;
         self.save_config_now();
         self.start_scan_paths(folders, ctx);
     }
@@ -4581,6 +4782,25 @@ impl ShutterApp {
             .map(|folder| folder.to_string_lossy().into_owned())
             .collect();
         self.recent_scan_dir = self.state.local_dirs.first().cloned();
+        self.local_scan_loaded = false;
+    }
+
+    /// 首次打开本地片库 / 切回本地来源时，再按配置目录启动后台扫描。
+    fn ensure_local_library_loaded(&mut self, ctx: &Context) {
+        if !film::active_source().is_local() || self.scanning || self.local_scan_loaded {
+            return;
+        }
+        let folders: Vec<PathBuf> = self
+            .state
+            .local_dirs
+            .iter()
+            .map(|dir| PathBuf::from(dir.trim()))
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect();
+        if folders.is_empty() {
+            return;
+        }
+        self.start_scan_paths(folders, ctx);
     }
 
     fn start_scan_paths(&mut self, folders: Vec<PathBuf>, ctx: &Context) {
@@ -4618,6 +4838,7 @@ impl ShutterApp {
         self.scan_job = Some(ScanJob { cancel, join });
         self.scan_rx = Some(rx);
         self.scanning = true;
+        self.state.local_scanning = true;
         self.stop_engine();
         self.state.playing = false;
         let label = if folders.len() == 1 {
@@ -4651,6 +4872,7 @@ impl ShutterApp {
         self.scan_job = Some(ScanJob { cancel, join });
         self.scan_rx = Some(rx);
         self.scanning = true;
+        self.state.local_scanning = false;
         self.stop_engine();
         self.state.playing = false;
         self.toast(
@@ -4675,6 +4897,7 @@ impl ShutterApp {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.scan_rx = None;
                     self.scanning = false;
+                    self.state.local_scanning = false;
                     None
                 }
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -4684,6 +4907,7 @@ impl ShutterApp {
         if let Some(result) = received {
             self.scan_rx = None;
             self.scanning = false;
+            self.state.local_scanning = false;
             if let Some(job) = self.scan_job.take() {
                 if let Some(join) = job.join {
                     let _ = join.join();
@@ -4707,7 +4931,11 @@ impl ShutterApp {
     ) {
         let found = outcome.films.len();
         let remote = remote_url.is_some();
+        self.state.local_scanning = false;
         if found == 0 {
+            if !remote {
+                self.local_scan_loaded = false;
+            }
             let detail = outcome
                 .notes
                 .first()
@@ -4728,6 +4956,11 @@ impl ShutterApp {
                 )
             };
             self.toast(msg, ctx);
+            return;
+        }
+        if !remote && !film::active_source().is_local() {
+            // 扫描期间已切到其他来源：不把当前来源抢回本地片库，下次切回本地再重新扫描。
+            self.local_scan_loaded = false;
             return;
         }
         let previous = self.state.capture_config();
@@ -4751,6 +4984,7 @@ impl ShutterApp {
             film::install_remote_library(films);
         } else {
             film::install_library(films);
+            self.local_scan_loaded = true;
             if let Some(dirs) = roots {
                 let configured: Vec<String> = dirs
                     .iter()
@@ -4764,6 +4998,7 @@ impl ShutterApp {
         }
         self.state = PlaybackState::default();
         self.state.apply_saved(&previous);
+        self.state.local_scanning = false;
         if !remote {
             if let Some(dirs) = roots {
                 if self.state.local_dirs.is_empty() {
@@ -4923,10 +5158,33 @@ impl ShutterApp {
                 ctx.request_repaint();
             }
             PlaybackAction::ActivateLibraryEntry(_) => {
+                if film::active_source() == SourceId::Smb && self.state.library.open {
+                    if let Some(current) = self.state.library.smb_path.last().cloned() {
+                        if smb_model::dir_error(&current).is_some()
+                            && smb_model::clear_dir_error(&current)
+                        {
+                            self.ensure_smb_browse_loaded(ctx);
+                            return;
+                        }
+                    }
+                }
                 // 激活影片后 Overlay 关闭：片库双击 / 详情「播放」都会直接起播。
                 // 文件夹、分区等激活后 Overlay 仍保持打开，不触碰引擎。
                 if !self.state.library.open && self.real_mode() {
-                    self.sync_film_meta();
+                    if self.state.library.global_history_mode() {
+                        // 全局播放记录可能切回其他来源：清理旧的在线任务并同步来源状态。
+                        self.abandon_bilibili_browse_job();
+                        self.abandon_bilibili_play_job();
+                        self.abandon_douyin_browse_job();
+                        self.abandon_douyin_play_job();
+                        self.douyin_search_due = None;
+                        self.abandon_hongguo_browse_job();
+                        self.abandon_hongguo_episodes_job();
+                        self.abandon_hongguo_play_job();
+                        self.sync_after_source_change();
+                    } else {
+                        self.sync_film_meta();
+                    }
                     self.stop_engine();
                     if self.state.pending_hongguo_series.is_some() {
                         // 红果短剧先拉取分集目录再起播第 1 集；此处只停旧引擎并保持 loading。
@@ -4938,6 +5196,7 @@ impl ShutterApp {
                 }
             }
             PlaybackAction::OpenLibrary { .. } => {
+                self.ensure_local_library_loaded(ctx);
                 self.abandon_bilibili_browse_job();
                 self.abandon_douyin_browse_job();
                 self.douyin_search_due = None;
@@ -4999,6 +5258,7 @@ impl ShutterApp {
                 if dirs.is_empty() {
                     return;
                 }
+                self.local_scan_loaded = false;
                 self.save_config_now();
                 let folders: Vec<PathBuf> = dirs.into_iter().map(PathBuf::from).collect();
                 self.start_scan_paths(folders, ctx);
@@ -5052,6 +5312,9 @@ impl ShutterApp {
                     && self.smb_job.is_none()
                 {
                     self.start_smb_scan(ctx);
+                }
+                if film::active_source() == SourceId::Local {
+                    self.ensure_local_library_loaded(ctx);
                 }
                 ctx.request_repaint();
             }
@@ -5206,6 +5469,7 @@ impl ShutterApp {
                 }
             }
             PlaybackAction::SubmitSmbShare => self.handle_smb_submit(ctx),
+            PlaybackAction::CancelSmbScan => self.handle_smb_cancel_scan(ctx),
             PlaybackAction::DeleteSmbShare(id) => self.handle_smb_delete(id, ctx),
             PlaybackAction::RescanSmbShares
                 if !self.smb_prefs.is_empty() && self.smb_job.is_none() =>
@@ -5224,6 +5488,7 @@ impl ShutterApp {
         self.stop_engine();
         self.cancel_scan_job();
         self.cancel_smb_job();
+        self.cancel_smb_dir_job();
         self.unmount_smb_shares();
         self.abandon_jellyfin_job();
         self.abandon_bilibili_jobs();
@@ -5236,6 +5501,7 @@ impl Drop for ShutterApp {
         self.stop_engine();
         self.cancel_scan_job();
         self.cancel_smb_job();
+        self.cancel_smb_dir_job();
         self.abandon_jellyfin_job();
         self.abandon_bilibili_jobs();
         self.save_config_now();

@@ -206,7 +206,10 @@ pub fn draw(v: &mut View, rect: Rect) {
                 match source {
                     SourceId::Local => Icon::HardDrives,
                     SourceId::Jellyfin | SourceId::Emby => Icon::MonitorPlay,
-                    SourceId::Bilibili | SourceId::Douyin | SourceId::DouyinJingxuan | SourceId::Hongguo => Icon::Play,
+                    SourceId::Bilibili
+                    | SourceId::Douyin
+                    | SourceId::DouyinJingxuan
+                    | SourceId::Hongguo => Icon::Play,
                     SourceId::Smb => Icon::HardDrives,
                 },
                 Rect::from_min_size(
